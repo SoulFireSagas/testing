@@ -1,0 +1,11 @@
+kurigram
+tgcrypto
+pymongo
+shortzy
+aiohttp
+pytz
+motor
+dnspython
+emoji
+psutil
+parse-torrent-title

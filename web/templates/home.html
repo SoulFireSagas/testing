@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SS Bots | Premium Telegram Services</title>
+    <meta name="description" content="Premium Telegram automation services by SS Bots. Stream, download and enjoy your favorite content.">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&family=Outfit:wght@600;700;800&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --primary: #7c3aed;
+            --primary-light: #a78bfa;
+            --primary-dark: #5b21b6;
+            --accent: #06b6d4;
+            --bg-dark: #020617; /* Deeper, richer dark background */
+            --card-bg: rgba(15, 23, 42, 0.4);
+            --border: rgba(255, 255, 255, 0.08);
+            --light: #f8fafc;
+            --muted: #94a3b8;
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'Inter', sans-serif;
+            background: var(--bg-dark);
+            color: var(--light);
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            overflow-x: hidden;
+        }
+        h1, h2, .btn { font-family: 'Outfit', sans-serif; }
+        
+        .bg-mesh {
+            position: fixed; inset: 0; z-index: -2;
+            background:
+                radial-gradient(circle at 15% 50%, rgba(124, 58, 237, 0.15) 0%, transparent 50%),
+                radial-gradient(circle at 85% 30%, rgba(6, 182, 212, 0.15) 0%, transparent 50%),
+                var(--bg-dark);
+        }
+        .bg-grid {
+            position: fixed; inset: 0; z-index: -1;
+            background-image: linear-gradient(rgba(255,255,255,0.03) 1px, transparent 1px),
+                              linear-gradient(90deg, rgba(255,255,255,0.03) 1px, transparent 1px);
+            background-size: 50px 50px;
+            mask-image: radial-gradient(ellipse at center, black 40%, transparent 80%);
+            -webkit-mask-image: radial-gradient(ellipse at center, black 40%, transparent 80%);
+        }
+        .orb {
+            position: fixed; border-radius: 50%; filter: blur(90px); z-index: -1; animation: drift 15s ease-in-out infinite;
+        }
+        .orb-1 { width: 450px; height: 450px; background: rgba(124,58,237,0.12); top: -15%; left: -10%; }
+        .orb-2 { width: 350px; height: 350px; background: rgba(6,182,212,0.1); bottom: -10%; right: -10%; animation-delay: -7.5s; }
+        @keyframes drift {
+            0%, 100% { transform: translate(0,0) scale(1); }
+            33% { transform: translate(40px,-30px) scale(1.1); }
+            66% { transform: translate(-30px,40px) scale(0.9); }
+        }
+        
+        .wrapper { width: 100%; max-width: 580px; padding: 2rem 1.5rem; text-align: center; }
+        
+        .logo-icon {
+            font-size: 4.5rem; color: var(--primary-light);
+            filter: drop-shadow(0 0 30px rgba(124,58,237,0.6));
+            animation: float 6s ease-in-out infinite, fadeDown 0.8s ease forwards;
+            margin-bottom: 1.5rem; display: block;
+        }
+        @keyframes float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-15px); } }
+        
+        h1 {
+            font-size: 3.5rem; font-weight: 800; line-height: 1.1; letter-spacing: -0.02em;
+            background: linear-gradient(135deg, #ffffff 0%, var(--primary-light) 50%, var(--accent) 100%);
+            -webkit-background-clip: text; background-clip: text; color: transparent;
+            margin-bottom: 1rem; animation: fadeUp 0.8s 0.1s ease both;
+        }
+        .tagline {
+            font-size: 1.1rem; color: var(--muted); margin-bottom: 2.5rem;
+            font-weight: 400; line-height: 1.6; animation: fadeUp 0.8s 0.2s ease both;
+        }
+        
+        .card {
+            background: var(--card-bg); backdrop-filter: blur(30px); -webkit-backdrop-filter: blur(30px);
+            border: 1px solid var(--border); border-radius: 28px;
+            padding: 3rem 2.5rem; position: relative; overflow: hidden;
+            animation: fadeUp 0.8s 0.3s ease both;
+            box-shadow: inset 0 1px 0 rgba(255,255,255,0.1), 0 30px 60px rgba(0,0,0,0.5);
+        }
+        .card::before {
+            content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px;
+            background: linear-gradient(90deg, transparent, rgba(124,58,237,0.8), rgba(6,182,212,0.6), transparent);
+        }
+        
+        .card-icon {
+            width: 80px; height: 80px; border-radius: 22px; margin: 0 auto 1.5rem;
+            background: linear-gradient(135deg, rgba(124,58,237,0.2), rgba(6,182,212,0.1));
+            border: 1px solid rgba(124,58,237,0.3); display: flex; align-items: center;
+            justify-content: center; font-size: 2.2rem; color: var(--primary-light);
+            animation: pulse 3s ease infinite; box-shadow: inset 0 2px 10px rgba(255,255,255,0.05);
+        }
+        @keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(124,58,237,0.4); } 50% { box-shadow: 0 0 0 15px rgba(124,58,237,0); } }
+        
+        h2 { font-size: 1.8rem; font-weight: 700; color: var(--light); margin-bottom: 0.75rem; letter-spacing: -0.01em; }
+        .card-desc { color: var(--muted); font-size: 1rem; line-height: 1.7; margin-bottom: 2rem; }
+        
+        .btn-group { display: flex; flex-direction: column; gap: 1rem; }
+        .btn {
+            display: flex; align-items: center; justify-content: center; gap: 10px;
+            padding: 1.1rem 2rem; border-radius: 16px; font-weight: 600;
+            text-decoration: none; font-size: 1.05rem; border: none; cursor: pointer;
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1); position: relative; overflow: hidden;
+            letter-spacing: 0.5px;
+        }
+        .btn-primary {
+            background: linear-gradient(135deg, var(--primary), var(--primary-dark));
+            color: #ffffff; box-shadow: 0 10px 30px rgba(124,58,237,0.3), inset 0 1px 0 rgba(255,255,255,0.2);
+        }
+        .btn-primary:hover { transform: translateY(-3px); box-shadow: 0 15px 35px rgba(124,58,237,0.5), inset 0 1px 0 rgba(255,255,255,0.2); }
+        .btn-ghost {
+            background: rgba(255, 255, 255, 0.03); color: var(--light);
+            border: 1px solid var(--border); box-shadow: inset 0 1px 0 rgba(255,255,255,0.05);
+        }
+        .btn-ghost:hover { background: rgba(255, 255, 255, 0.08); transform: translateY(-3px); border-color: rgba(255, 255, 255, 0.2); }
+        .btn::after {
+            content: ''; position: absolute; inset: 0;
+            background: linear-gradient(45deg, transparent 30%, rgba(255,255,255,0.2) 50%, transparent 70%);
+            transform: translateX(-150%); transition: transform 0.6s ease;
+        }
+        .btn:hover::after { transform: translateX(150%); }
+        
+        @keyframes fadeDown { from { opacity: 0; transform: translateY(-20px); } to { opacity: 1; transform: translateY(0); } }
+        @keyframes fadeUp { from { opacity: 0; transform: translateY(20px); } to { opacity: 1; transform: translateY(0); } }
+        
+        @media(max-width: 480px) { h1 { font-size: 2.5rem; } .card { padding: 2rem 1.5rem; } .logo-icon { font-size: 3.5rem; } }
+    </style>
+</head>
+<body>
+    <div class="bg-mesh"></div>
+    <div class="bg-grid"></div>
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    
+    <div class="wrapper">
+        <i class="fas fa-robot logo-icon"></i>
+        <h1>SS Bots</h1>
+        <p class="tagline">Premium Telegram automation &amp; streaming services — fast, reliable, always online.</p>
+        
+        <div class="card">
+            <div class="card-icon"><i class="fas fa-bolt"></i></div>
+            <h2>Welcome to SS Bots</h2>
+            <p class="card-desc">Experience next-generation Telegram automation. Stay updated with the latest features and get dedicated support from our team.</p>
+            <div class="btn-group">
+                <a href="https://t.me/SS_Botz" class="btn btn-primary"><i class="fab fa-telegram"></i> Updates Channel</a>
+                <a href="https://t.me/SSbotz_Support" class="btn btn-ghost"><i class="fas fa-headset"></i> Support Group</a>
+            </div>
+        </div>
+    </div>
+    
+    <script>
+        document.addEventListener('mousemove', e => {
+            const x = e.clientX / window.innerWidth, y = e.clientY / window.innerHeight;
+            document.querySelector('.orb-1').style.transform = `translate(${x*30}px,${y*30}px) scale(1.05)`;
+            document.querySelector('.orb-2').style.transform = `translate(${-x*25}px,${-y*25}px) scale(1.05)`;
+        });
+    </script>
+<script defer src="https://static.cloudflareinsights.com/beacon.min.js/v8c78df7c7c0f484497ecbca7046644da1771523124516" integrity="sha512-8DS7rgIrAmghBFwoOTujcf6D9rXvH8xm8JQ1Ja01h9QX8EzXldiszufYa4IFfKdLUKTTrnSFXLDkUEOTrZQ8Qg==" data-cf-beacon='{"version":"2024.11.0","token":"56b1fe8889bb4c16b5f21afe12d513dd","r":1,"server_timing":{"name":{"cfCacheStatus":true,"cfEdge":true,"cfExtPri":true,"cfL4":true,"cfOrigin":true,"cfSpeedBrain":true},"location_startswith":null}}' crossorigin="anonymous"></script>
+</body>
+</html>
