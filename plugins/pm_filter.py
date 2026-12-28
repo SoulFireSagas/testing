@@ -8,8 +8,8 @@ from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, CallbackQ
 from pyrogram import Client, filters, enums
 from pyrogram.errors import MessageNotModified
 from Script import script
-from info import TUTORIAL, SHORTLINK_API, SHORTLINK_URL, SECOND_FILES_DATABASE_URL, ADMINS, MAX_BTN, DELETE_TIME, FILMS_LINK, LOG_CHANNEL, SUPPORT_GROUP, SUPPORT_LINK, UPDATES_LINK, LANGUAGES, QUALITY, UPDATE_CHANNEL_URL, TMDB_API_KEY
-from utils import get_poster, is_premium, get_size, is_subscribed, is_check_admin, get_wish, get_shortlink, get_readable_time, temp, get_settings, save_settings, auto_delete_message
+from info import TUTORIAL, SHORTLINK_API, SHORTLINK_URL, SECOND_FILES_DATABASE_URL, ADMINS, MAX_BTN, DELETE_TIME, FILMS_LINK, LOG_CHANNEL, SUPPORT_GROUP, SUPPORT_LINK, UPDATES_LINK, LANGUAGES, QUALITY, UPDATE_CHANNEL_URL
+from utils import is_premium, get_size, is_subscribed, is_check_admin, get_wish, get_shortlink, get_readable_time, temp, get_settings, save_settings, auto_delete_message
 from database.users_chats_db import db
 from database.ia_filterdb import get_search_results, get_all_search_results, delete_files, db_count_documents, second_db_count_documents
 from urllib.parse import quote_plus
@@ -581,32 +581,12 @@ async def advantage_spell_chok(message, s):
     search = message.text
     google_search = quote_plus(search)
     user_name = message.from_user.first_name
-    suggestions = []
     
-    if TMDB_API_KEY:
-        try:
-            movies = await get_poster(search, bulk=True)
-            if movies and isinstance(movies, list):
-                suggestions = movies[:5]
-        except Exception:
-            pass
-    
-    if suggestions:
-        btn = []
-        for movie in suggestions:
-            title = movie.get('title', '')
-            year = movie.get('year', '')
-            display_text = f"{title} ({year})" if year else title
-            btn.append([InlineKeyboardButton(display_text, callback_data=f"spell|{title}|{year}")])
-        btn.append([InlineKeyboardButton("⛔ Not There ⛔", callback_data=f"not_there|{search}")])
-        
-        k=await s.edit(text=script.SUGGESTION_TXT.format(user_name, search), reply_markup=InlineKeyboardMarkup(btn))
-    else:
-        btn = [
-            [InlineKeyboardButton("📝 Send Request", callback_data=f"send_request|{search}")],
-            [InlineKeyboardButton("🔎 Google Search", url=f"https://www.google.com/search?q={google_search}")],
-        ]
-        k = await s.edit(text=script.NOT_IN_DATABASE_TXT.format(user_name, search),reply_markup=InlineKeyboardMarkup(btn))
+    btn = [
+        [InlineKeyboardButton("📝 Send Request", callback_data=f"send_request|{search}")],
+        [InlineKeyboardButton("🔎 Google Search", url=f"https://www.google.com/search?q={google_search}")]
+    ]
+    k = await s.edit(text=script.NOT_IN_DATABASE_TXT.format(user_name, search),reply_markup=InlineKeyboardMarkup(btn))
 
     await auto_delete_message(k, 300)
 
