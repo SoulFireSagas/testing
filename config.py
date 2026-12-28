@@ -115,6 +115,26 @@ INDEX_EXTENSIONS = [extensions.lower() for extensions in environ.get('INDEX_EXTE
 PM_FILE_DELETE_TIME = int(environ.get('PM_FILE_DELETE_TIME', '300'))
 LONG_IMDB_DESCRIPTION = is_enabled("LONG_IMDB_DESCRIPTION", False)
 
+
+FILE_URIS = ["mongodb+srv://...", "mongodb+srv://..."]
+FILE_DB_NAME = "YourDBName"
+FILE_COLLECTION_NAME = "YourCollection"
+DB_SIZE_LIMIT_MB = 450
+SIZE_CHECK_INTERVAL = 300
+MAX_RESULTS = 500
+LIVE_GAP_WARN = 50
+MIN_FILE_SIZE_MB = 0
+ALLOWED_EXTENSIONS = {
+    "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg",
+    "ts", "m2ts", "3gp", "ogv", "vob", "divx", "rmvb",
+}
+BLOCKED_EXTENSIONS = {
+    "aria2", "qb", "!qb", "html", "htm", "jpg", "jpeg", "png", "js", "txt",
+    "srt", "nfo", "webp", "m4a", "exe", "iso", "rar", "zip", "inf", "mp3",
+    "pdf", "url", "tiff", "tif", "dat", "bundle", "hash", "json", "xml",
+    "bin", "ini", "dll", "config", "extension", "extenstion",
+}
+
 # boolean settings
 USE_CAPTION_FILTER = is_enabled('USE_CAPTION_FILTER', True)
 IS_VERIFY = is_enabled('IS_VERIFY', False)
