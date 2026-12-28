@@ -1,22 +1,41 @@
+# utils.py
 import logging
-from pyrogram.errors import UserNotParticipant, FloodWait
-from info import LONG_IMDB_DESCRIPTION, ADMINS, IS_PREMIUM, TIME_ZONE, VERIFY_EXPIRE, TMDB_API_KEY, UPDATES_SEND_CHANNELS, FILMS_LINK
-import asyncio
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-from pyrogram import enums
 import re
+import asyncio
 from datetime import datetime
-from database.users_chats_db import db
-from shortzy import Shortzy
+from typing import Optional
+
 import pytz
-import aiohttp 
-from typing import List, Dict, Optional
+import aiohttp
+from pyrogram import enums
+from pyrogram.errors import UserNotParticipant, FloodWait
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from shortzy import Shortzy
+
+from info import (
+    LONG_IMDB_DESCRIPTION, ADMINS, IS_PREMIUM, TIME_ZONE, VERIFY_EXPIRE,
+    TMDB_API_KEY, UPDATES_SEND_CHANNELS, FILMS_LINK
+)
+from database.users_chats_db import db
 from Script import script
 from series.series_parser import parse_series_info, parse_series_title
 
 logger = logging.getLogger(__name__)
 
-class temp(object):
+RESTART_FILE = "restart.json"
+
+LINK_RE = re.compile(
+    r"^(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/(?:c/)?([A-Za-z0-9_]+)/(\d+)/?$"
+)
+
+MEDIA_ATTRS = (
+    enums.MessageMediaType.VIDEO,
+    enums.MessageMediaType.DOCUMENT,
+    enums.MessageMediaType.AUDIO,
+)
+
+
+class Temp:
     START_TIME = 0
     BANNED_USERS = []
     BANNED_CHATS = []
@@ -34,6 +53,150 @@ class temp(object):
     SEARCH_RESULT = {}
     PENDING_MESSAGE = {}
     PENDING_POST = {}
+    # indexing
+    BOT_NAME = "FileIndexBot"
+    BOT_USERNAME = ""
+    OWNER = 0
+    ADMINS = []
+    CHANNELS = []
+    CURRENT = 0
+    INDEXING = False
+
+
+temp = Temp()
+
+
+def get_size(size_bytes) -> str:
+    size = float(max(0, int(size_bytes or 0)))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024.0 or unit == "TB":
+            return f"{int(size)} {unit}" if unit == "B" else f"{size:.2f} {unit}"
+        size /= 1024.0
+    return "0 B"
+
+
+def fmt_time(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    days, rem = divmod(sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts = []
+    if days: parts.append(f"{days}d")
+    if hours: parts.append(f"{hours}h")
+    if minutes: parts.append(f"{minutes}m")
+    parts.append(f"{secs}s")
+    return " ".join(parts)
+
+
+def get_media(message):
+    if not message or getattr(message, "empty", False) or not getattr(message, "media", None):
+        return None
+    if message.media not in MEDIA_ATTRS:
+        return None
+    media = getattr(message, message.media.value, None)
+    if not media:
+        return None
+    media.file_type = message.media.value
+    media.caption = getattr(message, "caption", None)
+    return media
+
+
+def should_index(media) -> bool:
+    if not media or not getattr(media, "file_id", None):
+        return False
+    import config
+    size_bytes = int(getattr(media, "file_size", 0) or 0)
+    min_bytes = max(0, int(config.MIN_FILE_SIZE_MB)) * 1024 * 1024
+    if min_bytes and size_bytes < min_bytes:
+        return False
+    raw_name = str(getattr(media, "file_name", "") or "").strip().lower()
+    if raw_name and "." in raw_name:
+        ext = raw_name.rsplit(".", 1)[-1]
+        if ext in config.BLOCKED_EXTENSIONS:
+            return False
+        if config.ALLOWED_EXTENSIONS and ext not in config.ALLOWED_EXTENSIONS:
+            return False
+    return True
+
+
+def list_to_str(k):
+    if not k:
+        return "N/A"
+    elif len(k) == 1:
+        return str(k[0])
+    else:
+        return ", ".join(str(i) for i in k)
+
+
+def humanbytes(size):
+    if not size:
+        return ""
+    power = 2**10
+    n = 0
+    Dic_powerN = {0: ' ', 1: 'Ki', 2: 'Mi', 3: 'Gi', 4: 'Ti'}
+    while size > power:
+        size /= power
+        n += 1
+    return str(round(size, 2)) + " " + Dic_powerN[n] + 'B'
+
+
+def get_readable_time(seconds):
+    periods = [('d', 86400), ('h', 3600), ('m', 60), ('s', 1)]
+    result = ''
+    for period_name, period_seconds in periods:
+        if seconds >= period_seconds:
+            period_value, seconds = divmod(seconds, period_seconds)
+            result += f'{int(period_value)}{period_name}'
+    return result
+
+
+def get_wish():
+    time = datetime.now(pytz.timezone(TIME_ZONE))
+    now = time.strftime("%H")
+    if now < "12":
+        status = "ɢᴏᴏᴅ ᴍᴏʀɴɪɴɢ 🌞"
+    elif now < "18":
+        status = "ɢᴏᴏᴅ ᴀꜰᴛᴇʀɴᴏᴏɴ 🌗"
+    else:
+        status = "ɢᴏᴏᴅ ɴɪɢʜᴛ 🌘"
+    return status
+
+
+async def get_seconds(time_string):
+    def extract_value_and_unit(ts):
+        value = ""
+        unit = ""
+        index = 0
+        while index < len(ts) and ts[index].isdigit():
+            value += ts[index]
+            index += 1
+        unit = ts[index:]
+        if value:
+            value = int(value)
+        return value, unit
+    value, unit = extract_value_and_unit(time_string)
+    if unit == 's':
+        return value
+    elif unit == 'min':
+        return value * 60
+    elif unit == 'hour':
+        return value * 3600
+    elif unit == 'day':
+        return value * 86400
+    elif unit == 'month':
+        return value * 86400 * 30
+    elif unit == 'year':
+        return value * 86400 * 365
+    else:
+        return 0
+
+
+async def is_check_admin(bot, chat_id, user_id):
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+        return member.status in [enums.ChatMemberStatus.ADMINISTRATOR, enums.ChatMemberStatus.OWNER]
+    except:
+        return False
 
 
 async def is_subscribed(bot, query):
@@ -41,7 +204,7 @@ async def is_subscribed(bot, query):
     if await is_premium(query.from_user.id, bot):
         return btn
     f_channels = await db.get_force_sub_channels()
-    
+
     for chat_id in f_channels:
         try:
             chat = await bot.get_chat(int(chat_id))
@@ -58,9 +221,9 @@ async def is_subscribed(bot, query):
         except Exception as e:
             logger.error(f"Force sub error for {chat_id}: {e}")
             continue
-    
+
     r_channels = await db.get_request_force_sub_channels()
-    
+
     for chat_id in r_channels:
         if not await db.find_join_req(query.from_user.id):
             try:
@@ -81,34 +244,16 @@ async def is_subscribed(bot, query):
                 continue
     return btn
 
-async def is_check_admin(bot, chat_id, user_id):
-    try:
-        member = await bot.get_chat_member(chat_id, user_id)
-        return member.status in [enums.ChatMemberStatus.ADMINISTRATOR, enums.ChatMemberStatus.OWNER]
-    except:
-        return False
-
-def list_to_str(k):
-    if not k:
-        return "N/A"
-    elif len(k) == 1:
-        return str(k[0])
-    else:
-        return ", ".join(str(i) for i in k)
-
 
 async def get_poster(query, bulk=False, id=False, file=None):
-    """Get movie/TV show poster and info from TMDB"""
     if not TMDB_API_KEY:
         return None
-    
     TMDB_BASE = "https://api.themoviedb.org/3"
     year = None
     title = query
 
     if not id:
         query = query.strip()
-
         year_match = re.findall(r"[1-2]\d{3}$", query)
         if year_match:
             year = year_match[0]
@@ -119,11 +264,7 @@ async def get_poster(query, bulk=False, id=False, file=None):
                 year = file_year[0]
 
         url = f"{TMDB_BASE}/search/multi"
-        params = {
-            "api_key": TMDB_API_KEY,
-            "query": title
-        }
-
+        params = {"api_key": TMDB_API_KEY, "query": title}
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(url, params=params) as response:
@@ -134,14 +275,9 @@ async def get_poster(query, bulk=False, id=False, file=None):
         except Exception:
             return None
 
-        results = [
-            r for r in data.get("results", [])
-            if r.get("media_type") in ["movie", "tv"]
-        ]
-
+        results = [r for r in data.get("results", []) if r.get("media_type") in ["movie", "tv"]]
         if not results:
             return None
-
         if year:
             filtered = []
             for r in results:
@@ -150,7 +286,6 @@ async def get_poster(query, bulk=False, id=False, file=None):
                     filtered.append(r)
             if filtered:
                 results = filtered
-
         if bulk:
             _bulk = []
             for r in results[:10]:
@@ -158,20 +293,13 @@ async def get_poster(query, bulk=False, id=False, file=None):
                 release = r.get("release_date") or r.get("first_air_date")
                 _year = release[:4] if release else None
                 if _title:
-                    _bulk.append({
-                        "title": _title,
-                        "id": r["id"],
-                        "year": _year
-                    })
+                    _bulk.append({"title": _title, "id": r["id"], "year": _year})
             return _bulk
-
         data = results[0]
         tmdb_id = data["id"]
         media_type = data["media_type"]
-
     else:
         tmdb_id = query
-
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(f"{TMDB_BASE}/movie/{tmdb_id}", params={"api_key": TMDB_API_KEY}) as response:
@@ -200,20 +328,10 @@ async def get_poster(query, bulk=False, id=False, file=None):
             return None
 
     title = data.get("title") or data.get("name")
-
-    poster = None
-    if data.get("poster_path"):
-        poster = f"https://image.tmdb.org/t/p/original{data['poster_path']}"
-
+    poster = f"https://image.tmdb.org/t/p/original{data['poster_path']}" if data.get("poster_path") else None
     release_date = data.get("release_date") or data.get("first_air_date")
     genres = list_to_str([g["name"] for g in data.get("genres", [])])
-
-    runtime = None
-    if media_type == "movie":
-        runtime = data.get("runtime")
-    else:
-        runtime = list_to_str(data.get("episode_run_time"))
-
+    runtime = data.get("runtime") if media_type == "movie" else list_to_str(data.get("episode_run_time"))
     plot = data.get("overview") if LONG_IMDB_DESCRIPTION else str(data.get("overview"))[:200]
     rating = data.get("vote_average")
     votes = data.get("vote_count")
@@ -221,91 +339,52 @@ async def get_poster(query, bulk=False, id=False, file=None):
     countries = list_to_str([c["name"] for c in data.get("production_countries", [])])
 
     return {
-        "title": title,
-        "tmdb_id": tmdb_id,
-        "kind": media_type,
-        "languages": languages,
-        "countries": countries,
-        "release_date": release_date,
-        "year": release_date[:4] if release_date else None,
-        "genres": genres,
-        "runtime": runtime,
-        "rating": rating,
-        "votes": votes,
-        "poster": poster,
-        "plot": plot,
+        "title": title, "tmdb_id": tmdb_id, "kind": media_type,
+        "languages": languages, "countries": countries,
+        "release_date": release_date, "year": release_date[:4] if release_date else None,
+        "genres": genres, "runtime": runtime, "rating": rating, "votes": votes,
+        "poster": poster, "plot": plot,
         "url": f"https://www.themoviedb.org/{media_type}/{tmdb_id}"
     }
 
 
 def extract_language_from_title(title, filename=None):
-    """Extract language from title or filename (supports full names and 3-letter codes)"""
     languages = {
-        'tamil': ['tamil', 'tam'],
-        'hindi': ['hindi', 'hin'],
-        'english': ['english', 'eng'],
-        'telugu': ['telugu', 'tel'],
-        'malayalam': ['malayalam', 'mal'],
-        'kannada': ['kannada', 'kan'],
-        'punjabi': ['punjabi', 'pun'],
-        'bengali': ['bengali', 'ben'],
-        'marathi': ['marathi', 'mar'],
-        'gujarati': ['gujarati', 'guj'],
-        'urdu': ['urdu', 'urd'],
-        'spanish': ['spanish', 'spa'],
-        'french': ['french', 'fre'],
-        'japanese': ['japanese', 'jap'],
-        'korean': ['korean', 'kor'],
-        'chinese': ['chinese', 'chi'],
-        'russian': ['russian', 'rus'],
-        'german': ['german', 'ger'],
-        'italian': ['italian', 'ita'],
-        'portuguese': ['portuguese', 'por'],
-        'arabic': ['arabic', 'ara'],
-        'dutch': ['dutch', 'dut'],
-        'turkish': ['turkish', 'tur'],
-        'indonesian': ['indonesian', 'ind'],
-        'vietnamese': ['vietnamese', 'vie'],
-        'thai': ['thai', 'tha'],
-        'persian': ['persian', 'per'],
-        'polish': ['polish', 'pol'],
-        'swedish': ['swedish', 'swe'],
-        'norwegian': ['norwegian', 'nor'],
-        'danish': ['danish', 'dan'],
-        'finnish': ['finnish', 'fin'],
-        'greek': ['greek', 'gre'],
-        'hebrew': ['hebrew', 'heb'],
-        'hungarian': ['hungarian', 'hun'],
-        'czech': ['czech', 'cze'],
-        'romanian': ['romanian', 'rom'],
-        'bulgarian': ['bulgarian', 'bul'],
-        'serbian': ['serbian', 'srp'],
+        'tamil': ['tamil', 'tam'], 'hindi': ['hindi', 'hin'], 'english': ['english', 'eng'],
+        'telugu': ['telugu', 'tel'], 'malayalam': ['malayalam', 'mal'],
+        'kannada': ['kannada', 'kan'], 'punjabi': ['punjabi', 'pun'],
+        'bengali': ['bengali', 'ben'], 'marathi': ['marathi', 'mar'],
+        'gujarati': ['gujarati', 'guj'], 'urdu': ['urdu', 'urd'],
+        'spanish': ['spanish', 'spa'], 'french': ['french', 'fre'],
+        'japanese': ['japanese', 'jap'], 'korean': ['korean', 'kor'],
+        'chinese': ['chinese', 'chi'], 'russian': ['russian', 'rus'],
+        'german': ['german', 'ger'], 'italian': ['italian', 'ita'],
+        'portuguese': ['portuguese', 'por'], 'arabic': ['arabic', 'ara'],
+        'dutch': ['dutch', 'dut'], 'turkish': ['turkish', 'tur'],
+        'indonesian': ['indonesian', 'ind'], 'vietnamese': ['vietnamese', 'vie'],
+        'thai': ['thai', 'tha'], 'persian': ['persian', 'per'],
+        'polish': ['polish', 'pol'], 'swedish': ['swedish', 'swe'],
+        'norwegian': ['norwegian', 'nor'], 'danish': ['danish', 'dan'],
+        'finnish': ['finnish', 'fin'], 'greek': ['greek', 'gre'],
+        'hebrew': ['hebrew', 'heb'], 'hungarian': ['hungarian', 'hun'],
+        'czech': ['czech', 'cze'], 'romanian': ['romanian', 'rom'],
+        'bulgarian': ['bulgarian', 'bul'], 'serbian': ['serbian', 'srp'],
         'croatian': ['croatian', 'cro'],
     }
-    
     search_text = f"{title} {filename or ''}".lower()
-    
     for language, variants in languages.items():
         for variant in variants:
             if re.search(rf'\b{re.escape(variant)}\b', search_text):
                 return language.capitalize()
-    
     return "Original Audio"
 
 
 async def send_update(title, year, filename=None):
-    """
-    Send update to all configured channels when new movie/series is added.
-    """
     from database.ia_filterdb import updates_collection
-    
     if not UPDATES_SEND_CHANNELS:
         return
-    
-    # If year is None, use empty string for TMDB search
     search_year = year if year else ""
     tmdb_data = await get_poster(f"{title} {search_year}".strip())
-    
     if tmdb_data:
         exact_title = tmdb_data.get('title', title)
         exact_year = tmdb_data.get('year', year)
@@ -318,22 +397,14 @@ async def send_update(title, year, filename=None):
         genre = 'N/A'
         rating = 'N/A'
         language = extract_language_from_title(title, filename)
-    
-    # Check duplicate - handle None year
+
     if exact_year is None or exact_year == 0:
-        existing = await updates_collection.find_one({
-            "title": exact_title.lower().strip()
-        })
+        existing = await updates_collection.find_one({"title": exact_title.lower().strip()})
     else:
-        existing = await updates_collection.find_one({
-            "title": exact_title.lower().strip(),
-            "year": exact_year
-        })
-    
+        existing = await updates_collection.find_one({"title": exact_title.lower().strip(), "year": exact_year})
     if existing:
         return
-    
-    # Detect if it's a series
+
     is_series = False
     season = None
     if filename:
@@ -341,45 +412,27 @@ async def send_update(title, year, filename=None):
         if series_info and series_info.get('season') is not None:
             is_series = True
             season = series_info.get('season')
-    
-    # Build and send notification
+
     if is_series and season:
         await send_series_notification(exact_title, exact_year, season, genre, rating, language)
     else:
         await send_movie_notification(exact_title, exact_year, genre, rating, language)
-    
-    # Mark as notified - store only what we need
+
     try:
-        data = {
-            "title": exact_title.lower().strip(),
-            "notified_at": datetime.now()
-        }
+        data = {"title": exact_title.lower().strip(), "notified_at": datetime.now()}
         if exact_year:
             data["year"] = exact_year
-        
         await updates_collection.insert_one(data)
-    except DuplicateKeyError:
+    except Exception:
         pass
 
 
 async def send_movie_notification(title, year, genre, rating, language):
-    """Send movie notification"""
-    
+    from pyrogram import enums as pgenums
     rating_text = f"{rating}/10" if rating != 'N/A' else 'N/A'
-    
-    # Format genres with hashtags
-    if genre != 'N/A':
-        genre_list = [f"#{g.replace(' ', '')}" for g in genre.split(', ')]
-        genre_text = ", ".join(genre_list)
-    else:
-        genre_text = "#N/A"
-    
-    # Format language with hashtag
+    genre_text = ", ".join([f"#{g.replace(' ', '')}" for g in genre.split(', ')]) if genre != 'N/A' else "#N/A"
     language_hashtag = f"#{language.replace(' ', '')}" if language != "Original Audio" else "#OriginalAudio"
-    
-    # Only show year if it exists
     title_display = f"{title} {year}" if year else title
-    
     caption = f"""<b><blockquote>➪ Title : <code>{title_display}</code></blockquote> 
 ═════════════════════ 
 🍿 Type : #MOVIE
@@ -387,48 +440,26 @@ async def send_movie_notification(title, year, genre, rating, language):
 📽 Genre: {genre_text}
 ⭐️ Rating: {rating_text}
 ═════════════════════</b>"""
-    
     btn = [[InlineKeyboardButton('✅ GET HERE ✅', url=FILMS_LINK)]]
-    
     sticker_id = "CAACAgUAAxkBAAERlzVqYq3Au_ImgjCK5uFKtL-Sp6Q-BgACARIAAqifuVdQTPegpcP5Lz0E"
-    
     for channel_id in UPDATES_SEND_CHANNELS:
         try:
             await temp.BOT.send_message(
-                chat_id=channel_id,
-                text=caption,
-                reply_markup=InlineKeyboardMarkup(btn),
-                parse_mode=enums.ParseMode.HTML,
-                disable_web_page_preview=True
+                chat_id=channel_id, text=caption, reply_markup=InlineKeyboardMarkup(btn),
+                parse_mode=pgenums.ParseMode.HTML, disable_web_page_preview=True
             )
-            # Send sticker after message
-            await temp.BOT.send_sticker(
-                chat_id=channel_id,
-                sticker=sticker_id
-            )
+            await temp.BOT.send_sticker(chat_id=channel_id, sticker=sticker_id)
         except Exception as e:
             logger.error(f"❌ Failed to send update to {channel_id}: {e}")
 
 
 async def send_series_notification(title, year, season, genre, rating, language):
-    """Send series notification"""
-    
+    from pyrogram import enums as pgenums
     rating_text = f"{rating}/10" if rating != 'N/A' else 'N/A'
-    
-    # Format genres with hashtags
-    if genre != 'N/A':
-        genre_list = [f"#{g.replace(' ', '')}" for g in genre.split(', ')]
-        genre_text = ", ".join(genre_list)
-    else:
-        genre_text = "#N/A"
-    
-    # Format language with hashtag
+    genre_text = ", ".join([f"#{g.replace(' ', '')}" for g in genre.split(', ')]) if genre != 'N/A' else "#N/A"
     language_hashtag = f"#{language.replace(' ', '')}" if language != "Original Audio" else "#OriginalAudio"
-    
-    # No year in series title
     season_display = f"S{season:02d}" if season else ""
     title_display = f"{title} {season_display}".strip()
-    
     caption = f"""<b><blockquote>➪ Title : <code>{title_display}</code></blockquote> 
 ═════════════════════ 
 🍿 Type : #SERIES
@@ -436,25 +467,15 @@ async def send_series_notification(title, year, season, genre, rating, language)
 📽 Genre: {genre_text}
 ⭐️ Rating: {rating_text}
 ═════════════════════</b>"""
-    
     btn = [[InlineKeyboardButton('✅ GET HERE ✅', url=FILMS_LINK)]]
-    
     sticker_id = "CAACAgUAAxkBAAERlzVqYq3Au_ImgjCK5uFKtL-Sp6Q-BgACARIAAqifuVdQTPegpcP5Lz0E"
-    
     for channel_id in UPDATES_SEND_CHANNELS:
         try:
             await temp.BOT.send_message(
-                chat_id=channel_id,
-                text=caption,
-                reply_markup=InlineKeyboardMarkup(btn),
-                parse_mode=enums.ParseMode.HTML,
-                disable_web_page_preview=True
+                chat_id=channel_id, text=caption, reply_markup=InlineKeyboardMarkup(btn),
+                parse_mode=pgenums.ParseMode.HTML, disable_web_page_preview=True
             )
-            # Send sticker after message
-            await temp.BOT.send_sticker(
-                chat_id=channel_id,
-                sticker=sticker_id
-            )
+            await temp.BOT.send_sticker(chat_id=channel_id, sticker=sticker_id)
         except Exception as e:
             logger.error(f"❌ Failed to send update to {channel_id}: {e}")
 
@@ -502,10 +523,7 @@ async def check_premium(bot):
             mp = p['status']
             if mp.get('premium') and mp.get('expire') and mp['expire'] < datetime.now():
                 try:
-                    await bot.send_message(
-                        p['id'],
-                        f"Your premium {mp['plan']} plan is expired in {mp['expire'].strftime('%Y.%m.%d %H:%M:%S')}, use /plan to activate new plan again"
-                    )
+                    await bot.send_message(p['id'], f"Your premium {mp['plan']} plan is expired in {mp['expire'].strftime('%Y.%m.%d %H:%M:%S')}, use /plan to activate new plan again")
                 except Exception:
                     pass
                 mp['expire'] = ''
@@ -524,7 +542,7 @@ async def broadcast_messages(user_id, message, pin):
     except FloodWait as e:
         await asyncio.sleep(e.value)
         return await broadcast_messages(user_id, message, pin)
-    except Exception as e:
+    except Exception:
         await db.delete_user(int(user_id))
         return "Error"
 
@@ -541,7 +559,7 @@ async def groups_broadcast_messages(chat_id, message, pin):
     except FloodWait as e:
         await asyncio.sleep(e.value)
         return await groups_broadcast_messages(chat_id, message, pin)
-    except Exception as e:
+    except Exception:
         await db.delete_chat(chat_id)
         return "Error"
 
@@ -560,30 +578,11 @@ async def save_settings(key, value):
     await db.update_settings(current)
 
 
-def get_size(size):
-    units = ["Bytes", "KB", "MB", "GB", "TB", "PB", "EB"]
-    size = float(size)
-    i = 0
-    while size >= 1024.0 and i < len(units):
-        i += 1
-        size /= 1024.0
-    return "%.2f %s" % (size, units[i])
-
-
 async def get_shortlink(url, api, link):
     shortzy = Shortzy(api_key=api, base_site=url)
     link = await shortzy.convert(link)
     return link
 
-
-def get_readable_time(seconds):
-    periods = [('d', 86400), ('h', 3600), ('m', 60), ('s', 1)]
-    result = ''
-    for period_name, period_seconds in periods:
-        if seconds >= period_seconds:
-            period_value, seconds = divmod(seconds, period_seconds)
-            result += f'{int(period_value)}{period_name}'
-    return result
 
 async def auto_delete_message(message, delay=300):
     async def _delete():
@@ -593,55 +592,3 @@ async def auto_delete_message(message, delay=300):
         except:
             pass
     asyncio.create_task(_delete())
-
-def get_wish():
-    time = datetime.now(pytz.timezone(TIME_ZONE))
-    now = time.strftime("%H")
-    if now < "12":
-        status = "ɢᴏᴏᴅ ᴍᴏʀɴɪɴɢ 🌞"
-    elif now < "18":
-        status = "ɢᴏᴏᴅ ᴀꜰᴛᴇʀɴᴏᴏɴ 🌗"
-    else:
-        status = "ɢᴏᴏᴅ ɴɪɢʜᴛ 🌘"
-    return status
-
-
-async def get_seconds(time_string):
-    def extract_value_and_unit(ts):
-        value = ""
-        unit = ""
-        index = 0
-        while index < len(ts) and ts[index].isdigit():
-            value += ts[index]
-            index += 1
-        unit = ts[index:]
-        if value:
-            value = int(value)
-        return value, unit
-    value, unit = extract_value_and_unit(time_string)
-    if unit == 's':
-        return value
-    elif unit == 'min':
-        return value * 60
-    elif unit == 'hour':
-        return value * 3600
-    elif unit == 'day':
-        return value * 86400
-    elif unit == 'month':
-        return value * 86400 * 30
-    elif unit == 'year':
-        return value * 86400 * 365
-    else:
-        return 0
-
-
-def humanbytes(size):
-    if not size:
-        return ""
-    power = 2**10
-    n = 0
-    Dic_powerN = {0: ' ', 1: 'Ki', 2: 'Mi', 3: 'Gi', 4: 'Ti'}
-    while size > power:
-        size /= power
-        n += 1
-    return str(round(size, 2)) + " " + Dic_powerN[n] + 'B'
