@@ -1,430 +1,395 @@
-# database/ia_filterdb.py - Complete fixed version
-
-import logging
-from struct import pack
-import re
-import base64
+# database/ia_filterdb.py
 import asyncio
+import base64
+import logging
+import re
 import time
-import PTN
+from struct import pack
+
 from motor.motor_asyncio import AsyncIOMotorClient
-from pymongo import TEXT, ASCENDING
-from pymongo.errors import DuplicateKeyError, OperationFailure
+from pymongo import ASCENDING, TEXT
+from pymongo.errors import BulkWriteError, DuplicateKeyError, OperationFailure
 from pyrogram.file_id import FileId
-from database.users_chats_db import data_db
-from info import USE_CAPTION_FILTER, FILES_DATABASE_URL, SECOND_FILES_DATABASE_URL, DATABASE_NAME, COLLECTION_NAME, MAX_BTN, MAX_SEARCH_RESULTS
-from utils import send_update
+
+import config
 
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
 
-# Database setup
-client = AsyncIOMotorClient(FILES_DATABASE_URL)
-db = client[DATABASE_NAME]
-collection = db[COLLECTION_NAME]
+SAVED = 1
+DUPLICATE = 0
+ERROR = 2
+RECONNECT_DELAY = 30
 
-second_client = None
-second_db = None
-second_collection = None
-
-if SECOND_FILES_DATABASE_URL:
-    second_client = AsyncIOMotorClient(SECOND_FILES_DATABASE_URL)
-    second_db = second_client[DATABASE_NAME]
-    second_collection = second_db[COLLECTION_NAME]
-
-updates_collection = data_db['notified_media']
+_URL_RE = re.compile(r"(?:https?://|t\.me/|telegram\.me/|telegram\.dog/|www\.)\S+", re.I)
+_NAME_CLEAN = re.compile(r"[\[\]\(\)\{\}@_\-\.\+~`!#$%^&*=|\\/;:<>?\"']+")
+_HSPACE = re.compile(r"[ \t\r\f\v]+")
 
 
-async def init_indexes():
+def clean_text(text: str) -> str:
+    if not text:
+        return ""
+    s = str(text)
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = _URL_RE.sub(" ", s)
+    s = _NAME_CLEAN.sub(" ", s)
+    return " ".join(s.split())
+
+
+def clean_name(text: str) -> str:
+    return clean_text(text)
+
+
+def clean_caption(text: str) -> str:
+    """
+    Preserve multi-line captions. Only collapse horizontal whitespace.
+    """
+    if not text:
+        return ""
+    s = str(text)
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = _URL_RE.sub(" ", s)
+    s = _NAME_CLEAN.sub(" ", s)
+    lines = []
+    for line in s.split("\n"):
+        line = _HSPACE.sub(" ", line).strip()
+        lines.append(line)
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
+
+
+def build_doc(media):
+    """
+    Build document for the main repo schema:
+      _id, file_name, file_size, caption, created_at (plain text epoch)
+    """
+    raw_id = getattr(media, "file_id", None)
+    if not raw_id:
+        return None
     try:
-        await updates_collection.create_index([("title", ASCENDING), ("year", ASCENDING)], unique=True, name="title_year_unique")
-        logger.info("✅ Updates collection indexes created/verified.")
-    except OperationFailure as e:
-        if e.code == 85:
-            logger.warning("⚠️ Updates index conflict detected. Dropping and recreating...")
-            await updates_collection.drop_indexes()
-            await updates_collection.create_index([("title", ASCENDING), ("year", ASCENDING)],unique=True,name="title_year_unique")
-            logger.info("✅ Updates collection indexes recreated successfully.")
-        else:
-            logger.exception(e)
-            logger.warning("Updates collection setup failed, but bot will continue.")
-
-    try:
-        await collection.create_index([("file_name", TEXT), ("caption", TEXT)], name="file_name_caption_text")
-        await collection.create_index([("created_at", ASCENDING)])
-        await collection.create_index([("created_at", -1)])
-        logger.info("✅ Primary database indexes created successfully")
-    except OperationFailure as e:
-        if 'quota' in str(e).lower():
-            if not SECOND_FILES_DATABASE_URL:
-                logger.error('❌ Your FILES_DATABASE_URL quota is full, add SECOND_FILES_DATABASE_URL')
-            else:
-                logger.info('⚠️ FILES_DATABASE_URL quota is full, using SECOND_FILES_DATABASE_URL')
-        elif e.code == 85:  # IndexOptionsConflict
-            logger.warning("⚠️ Index conflict detected. Dropping and recreating indexes...")
-            try:
-                await collection.drop_indexes()
-                await collection.create_index([("file_name", TEXT), ("caption", TEXT)], name="file_name_caption_text")
-                await collection.create_index([("created_at", ASCENDING)])
-                await collection.create_index([("created_at", -1)])
-                logger.info("✅ Indexes recreated successfully")
-            except Exception as ex:
-                logger.error(f"Failed to recreate indexes: {ex}")
-        else:
-            logger.exception(e)
-
-    # Initialize second database indexes
-    if SECOND_FILES_DATABASE_URL and second_collection is not None:
-        try:
-            await second_collection.create_index(
-                [("file_name", TEXT), ("caption", TEXT)], 
-                name="file_name_caption_text"
-            )
-            await second_collection.create_index([("created_at", ASCENDING)])
-            await second_collection.create_index([("created_at", -1)])
-            logger.info("✅ Secondary database indexes created successfully")
-        except OperationFailure as e:
-            if e.code == 85:
-                logger.warning("⚠️ Secondary DB index conflict. Recreating...")
-                try:
-                    await second_collection.drop_indexes()
-                    await second_collection.create_index([("file_name", TEXT), ("caption", TEXT)], name="file_name_caption_text")
-                    await second_collection.create_index([("created_at", ASCENDING)])
-                    await second_collection.create_index([("created_at", -1)])
-                    logger.info("✅ Secondary database indexes recreated successfully")
-                except Exception as ex:
-                    logger.error(f"Failed to recreate secondary indexes: {ex}")
-            else:
-                logger.exception(e)
-
-
-async def setup_database():
-    """Setup database connections and indexes"""
-    logger.info("🚀 Setting up database...")
-    await init_indexes()
-    logger.info("✅ Database setup complete!")
-
-
-async def second_db_count_documents():
-    """Get total documents in secondary database"""
-    if second_collection is None:
-        return 0
-    return await second_collection.count_documents({})
-
-
-async def db_count_documents():
-    """Get total documents in primary database"""
-    return await collection.count_documents({})
-
-
-async def trigger_update_if_new(title, year, filename=None):
-    """Check if movie is new and send notification"""
-    if not title:
-        return
-    
-    normalized_title = str(title).strip().lower()
-    try:
-        # Check if already exists
-        existing = await updates_collection.find_one({
-            "title": normalized_title,
-            "year": year
-        })
-        
-        if existing:
-            return
-        
-        # Insert new record
-        await updates_collection.insert_one({
-            "title": normalized_title,
-            "year": year
-        })
-        
-        await send_update(title, year, filename)
-        
-    except DuplicateKeyError:
-        logger.warning(f"⚠️ DuplicateKeyError for: {title} ({year})")
-        pass
+        packed, _ = unpack_new_file_id(raw_id)
     except Exception as e:
-        logger.error(f"❌ Error in trigger_update_if_new: {e}")
-        import traceback
-        traceback.print_exc()
+        logger.warning(f"Could not decode file_id: {e}")
+        return None
 
+    caption = getattr(media, "caption", None)
+    caption_text = ""
+    if caption:
+        caption_text = getattr(caption, "html", None) or str(caption)
 
-async def save_file(media):
-    """Save file to database with parsing for notifications"""
-    file_id = unpack_new_file_id(media.file_id)
-    file_name = re.sub(r"@\w+|(_|\-|\.|\+)", " ", str(media.file_name))
-    file_caption = re.sub(r"@\w+|(_|\-|\.|\+)", " ", str(media.caption)) if media.caption else ""
-    
-    document = {
-        '_id': file_id,
-        'file_name': file_name,
-        'file_size': media.file_size,
-        'caption': file_caption,
-        'created_at': time.time()
+    raw_name = getattr(media, "file_name", None) or ""
+    if not raw_name and caption_text:
+        for line in str(caption_text).split("\n"):
+            if line.strip():
+                raw_name = line.strip()[:200]
+                break
+
+    size = int(getattr(media, "file_size", 0) or 0)
+
+    return {
+        "_id": packed,
+        "file_name": clean_name(raw_name),
+        "file_size": size,
+        "caption": clean_caption(caption_text),
+        "created_at": str(int(time.time())),
     }
-    
-    # Parse title and year from filename using PTN
-    data = PTN.parse(file_name)
-    title = data.get('title')
-    year = data.get('year')
-    
-    logger.info(f"📊 PTN parsed: title='{title}', year='{year}' from '{file_name[:50]}'")
-    
-    try:
-        await collection.insert_one(document)
-        logger.info(f'✅ Saved - {file_name[:50]}...')
-        
-        # Pass file_name to trigger_update_if_new for series detection
-        await trigger_update_if_new(title, year, file_name)
-        
-        return True, 0  # Success
-        
-    except DuplicateKeyError:
-        logger.warning(f'⚠️ Already Saved - {file_name[:50]}...')
-        return False, 0  # Duplicate
-        
-    except OperationFailure as e:
-        if SECOND_FILES_DATABASE_URL and second_collection is not None:
-            try:
-                await second_collection.insert_one(document)
-                logger.info(f'✅ Saved to 2nd db - {file_name[:50]}...')
-                await trigger_update_if_new(title, year, file_name)
-                return True, 0  # Success
-            except DuplicateKeyError:
-                logger.warning(f'⚠️ Already Saved in 2nd db - {file_name[:50]}...')
-                return False, 0  # Duplicate
-        else:
-            logger.error(f'❌ Failed to save - {file_name[:50]}... Error: {e}')
-            return False, 1  # Error
 
 
-async def get_search_results(query, max_results=MAX_BTN, offset=0, lang=None, qual=None, 
-                            episode=None, season=None, fast=False, return_time=False):
-    """
-    Get paginated search results - CLEAN VERSION without aliases
-    """
-    started_at = time.perf_counter()
-    query = str(query).strip()
-    offset = max(int(offset or 0), 0)
-    max_results = max(int(max_results or 0), 0)
-    
-    if max_results == 0:
-        return [], '', 0
-
-    # Build regex pattern
-    modified_query = re.sub(r'[\(\[](\d{4})[\)\]]', r'\1', query)
-    
-    if not modified_query:
-        raw_pattern = '.'
-    elif ' ' not in modified_query:
-        raw_pattern = r'(\b|[\.\+\-_])' + re.escape(modified_query) + r'(\b|[\.\+\-_])'
-    else:
-        raw_pattern = modified_query.replace(' ', r'.*[\s\.\+\-_]')
-    
-    try:
-        regex = re.compile(raw_pattern, flags=re.IGNORECASE)
-    except:
-        regex = modified_query
-
-    # Build filter conditions
-    conditions = []
-    
-    if USE_CAPTION_FILTER:
-        conditions.append({'$or': [{'file_name': regex}, {'caption': regex}]})
-    else:
-        conditions.append({'file_name': regex})
-
-    # SIMPLE Language filter - NO ALIASES needed!
-    if lang and lang != "All":
-        lang_pattern = re.compile(r'\b' + re.escape(lang.lower()) + r'\b', flags=re.IGNORECASE)
-        conditions.append({'file_name': lang_pattern})
-    
-    # SIMPLE Quality filter
-    if qual and qual != "All":
-        qual_pattern = re.compile(qual.lower(), flags=re.IGNORECASE)
-        if USE_CAPTION_FILTER:
-            conditions.append({'$or': [{'file_name': qual_pattern}, {'caption': qual_pattern}]})
-        else:
-            conditions.append({'file_name': qual_pattern})
-    
-    # Combine conditions
-    if len(conditions) > 1:
-        filter_query = {'$and': conditions}
-    elif len(conditions) == 1:
-        filter_query = conditions[0]
-    else:
-        filter_query = {}
-
-    # Get total count
-    total_results = await collection.count_documents(filter_query)
-    if SECOND_FILES_DATABASE_URL and second_collection is not None:
-        total_results += await second_collection.count_documents(filter_query)
-    
-    # Get results for current page
-    cursor = collection.find(filter_query).sort('created_at', -1).skip(offset).limit(max_results)
-    results = await cursor.to_list(length=max_results)
-    
-    # Get results from second database if needed
-    if SECOND_FILES_DATABASE_URL and second_collection is not None:
-        if len(results) < max_results:
-            remaining = max_results - len(results)
-            first_db_count = await collection.count_documents(filter_query)
-            
-            if offset >= first_db_count:
-                sec_offset = offset - first_db_count
-                cursor2 = second_collection.find(filter_query).sort('created_at', -1).skip(sec_offset).limit(remaining)
-                results2 = await cursor2.to_list(length=remaining)
-                results.extend(results2)
-            else:
-                cursor2 = second_collection.find(filter_query).sort('created_at', -1).limit(remaining)
-                results2 = await cursor2.to_list(length=remaining)
-                results.extend(results2)
-    
-    # Calculate next offset
-    next_offset = offset + max_results
-    if next_offset >= total_results:
-        next_offset = ''
-    
-    return results, next_offset, total_results
+class Shard:
+    def __init__(self, number: int, uri: str):
+        self.number = number
+        self.uri = uri
+        self.client = None
+        self.col = None
+        self.online = False
+        self.full = False
+        self.size = 0
+        self.checked_at = 0.0
+        self.retry_at = 0.0
+        self.notified = False
 
 
-async def get_all_search_results(query):
-    """
-    Get ALL matching files using TEXT INDEX for fast searching.
-    Used by pm_filter.py for in-memory filtering (language/quality).
-    This is 5-10x faster than regex search!
-    """
-    query = str(query).strip()
-    
-    if not query:
-        # Return recent files if no query
-        recent_limit = MAX_SEARCH_RESULTS
-        results = []
-        
-        if recent_limit == 0:
-            # Unlimited - get all
-            cursor = collection.find({}).sort("created_at", -1)
-            docs = await cursor.to_list(length=None)
-            results.extend(docs)
-        else:
-            # Limited
-            cursor = collection.find({}).sort("created_at", -1).limit(recent_limit)
-            docs = await cursor.to_list(length=recent_limit)
-            results.extend(docs)
-        
-        # Also handle second database similarly
-        if SECOND_FILES_DATABASE_URL and second_collection is not None:
-            if recent_limit == 0:
-                cursor2 = second_collection.find({}).sort("created_at", -1)
-                docs2 = await cursor2.to_list(length=None)
-                results.extend(docs2)
-            else:
-                remaining = max(0, recent_limit - len(results))
-                if remaining > 0:
-                    cursor2 = second_collection.find({}).sort("created_at", -1).limit(remaining)
-                    docs2 = await cursor2.to_list(length=remaining)
-                    results.extend(docs2)
-        
-        return results
+class FileDB:
+    def __init__(self):
+        self.shards = []
+        self.limit = int(config.DB_SIZE_LIMIT_MB * 1024 * 1024)
+        self._ready = False
+        self._save_sem = None
+        self.round_robin = 0
+        self._rr_lock = asyncio.Lock()
 
-    # Clean query for text search (remove special characters)
-    search_terms = re.sub(r'[^\w\s]', ' ', query).strip()
-    
-    try:
-        # Use TEXT INDEX for fast searching
-        cursor = collection.find(
-            {"$text": {"$search": search_terms}},
-            {"score": {"$meta": "textScore"}}
-        ).sort([("score", {"$meta": "textScore"}), ("created_at", -1)])
-        
-        results = await cursor.to_list(length=None)
-        
-    except Exception as e:
-        # Fallback to regex if text search fails
-        logger.warning(f"⚠️ Text search failed, falling back to regex: {e}")
-        
-        # Build regex pattern
-        if ' ' not in query:
-            raw_pattern = r'(\b|[\.\+\-_])' + re.escape(query) + r'(\b|[\.\+\-_])'
-        else:
-            raw_pattern = query.replace(' ', r'.*[\s\.\+\-_]')
-        
+    async def init(self) -> bool:
+        if self._ready:
+            return any(s.online for s in self.shards)
+        self._save_sem = asyncio.Semaphore(10)
+        self.shards = [Shard(i, u) for i, u in enumerate(config.FILE_URIS, 1)]
+        await asyncio.gather(*(self._connect(s) for s in self.shards))
+        await asyncio.gather(*(self._refresh(s) for s in self.shards if s.online))
+        self._ready = True
+        online = [s.number for s in self.shards if s.online]
+        logger.info(f"File DB shards online: {online} / {len(self.shards)}")
+        return bool(online)
+
+    async def close(self):
+        for s in self.shards:
+            if s.client is not None:
+                s.client.close()
+        self._ready = False
+
+    async def _connect(self, shard: Shard):
+        shard.retry_at = time.time() + RECONNECT_DELAY
         try:
-            regex = re.compile(raw_pattern, flags=re.IGNORECASE)
-        except:
-            regex = query
-        
-        cursor = collection.find({'file_name': regex}).sort('created_at', -1)
-        results = await cursor.to_list(length=None)
-    
-    # Get results from second database
-    if SECOND_FILES_DATABASE_URL and second_collection is not None:
+            if shard.client is None:
+                shard.client = AsyncIOMotorClient(shard.uri, serverSelectionTimeoutMS=8000, maxPoolSize=20)
+            await shard.client.admin.command("ping")
+            shard.col = shard.client[config.FILE_DB_NAME][config.FILE_COLLECTION_NAME]
+            shard.online = True
+        except Exception as e:
+            shard.online = False
+            logger.error(f"File DB {shard.number}: connection failed: {e}")
+
+    async def _refresh(self, shard: Shard, force: bool = False):
+        now = time.time()
+        if not shard.online:
+            if force or now >= shard.retry_at:
+                await self._connect(shard)
+            if not shard.online:
+                return
         try:
-            cursor2 = second_collection.find(
-                {"$text": {"$search": search_terms}},
-                {"score": {"$meta": "textScore"}}
-            ).sort([("score", {"$meta": "textScore"}), ("created_at", -1)])
-            results2 = await cursor2.to_list(length=None)
-            results.extend(results2)
-        except:
-            # Fallback to regex for second DB
-            if ' ' not in query:
-                raw_pattern = r'(\b|[\.\+\-_])' + re.escape(query) + r'(\b|[\.\+\-_])'
-            else:
-                raw_pattern = query.replace(' ', r'.*[\s\.\+\-_]')
-            
+            stats = await shard.col.database.command("dbstats")
+            shard.size = int(stats.get("dataSize", 0)) + int(stats.get("indexSize", 0))
+            shard.full = shard.size >= self.limit
+            shard.checked_at = time.time()
+        except Exception as e:
+            logger.error(f"File DB {shard.number}: dbstats failed: {e}")
+            shard.online = False
+            shard.retry_at = time.time() + RECONNECT_DELAY
+
+    def _needs_refresh(self, shard: Shard, now: float) -> bool:
+        if shard.online:
+            return now - shard.checked_at >= config.SIZE_CHECK_INTERVAL
+        return now >= shard.retry_at
+
+    async def _usable(self):
+        now = time.time()
+        if any(self._needs_refresh(s, now) for s in self.shards):
+            stale = [s for s in self.shards if self._needs_refresh(s, time.time())]
+            await asyncio.gather(*(self._refresh(s) for s in stale))
+        return [s for s in self.shards if s.online and not s.full]
+
+    async def _pick_round_robin(self):
+        usable = await self._usable()
+        if not usable:
+            return None
+        async with self._rr_lock:
+            idx = self.round_robin % len(usable)
+            self.round_robin += 1
+            return usable[idx]
+
+    @staticmethod
+    def _is_quota_error(e: Exception) -> bool:
+        return getattr(e, "code", None) == 8000 or "quota" in str(e).lower()
+
+    async def _exists(self, shard: Shard, _id: str) -> bool:
+        try:
+            return await shard.col.find_one({"_id": _id}, {"_id": 1}) is not None
+        except Exception:
+            return False
+
+    async def save_file(self, media, source: str = ""):
+        if not self._ready:
+            await self.init()
+        async with self._save_sem:
+            doc = build_doc(media)
+            if doc is None:
+                return False, ERROR
+            online = [s for s in self.shards if s.online]
+            if not online:
+                return False, ERROR
+            found = await asyncio.gather(*(self._exists(s, doc["_id"]) for s in online))
+            if any(found):
+                return False, DUPLICATE
+            for shard in await self._usable():
+                try:
+                    await shard.col.insert_one(doc)
+                    return True, SAVED
+                except DuplicateKeyError:
+                    return False, DUPLICATE
+                except OperationFailure as e:
+                    if self._is_quota_error(e):
+                        shard.full = True
+                        shard.checked_at = time.time()
+                except Exception as e:
+                    logger.error(f"File DB {shard.number}: insert failed: {e}")
+            return False, ERROR
+
+    async def save_many(self, docs: list[dict]):
+        if not docs:
+            return 0, 0, 0
+        if not self._ready:
+            await self.init()
+        async with self._save_sem:
+            usable = await self._usable()
+            online = [s for s in self.shards if s.online]
+            if not online:
+                return 0, 0, len(docs)
+            unique = {d["_id"]: d for d in docs}
+            dup = len(docs) - len(unique)
+            ids = list(unique)
+
+            async def known(shard):
+                try:
+                    cursor = shard.col.find({"_id": {"$in": ids}}, {"_id": 1})
+                    return {x["_id"] async for x in cursor}
+                except Exception:
+                    return set()
+
+            found = set().union(*await asyncio.gather(*(known(s) for s in online)))
+            dup += len(found)
+            todo = [d for fid, d in unique.items() if fid not in found]
+            saved = 0
+            for shard in usable:
+                if not todo:
+                    break
+                try:
+                    res = await shard.col.insert_many(todo, ordered=False)
+                    saved += len(res.inserted_ids)
+                    todo = []
+                except BulkWriteError as e:
+                    errs = e.details.get("writeErrors", [])
+                    saved += int(e.details.get("nInserted", 0))
+                    dup += sum(1 for x in errs if x.get("code") == 11000)
+                    if any(x.get("code") == 8000 for x in errs):
+                        shard.full = True
+                        shard.checked_at = time.time()
+                    failed = sorted({x["index"] for x in errs if x.get("code") != 11000})
+                    todo = [todo[i] for i in failed]
+                except Exception as e:
+                    logger.error(f"File DB {shard.number}: insert_many failed: {e}")
+                    if self._is_quota_error(e):
+                        shard.full = True
+                        shard.checked_at = time.time()
+            return saved, dup, len(todo)
+
+    async def _search_one(self, shard, query: str, limit: int):
+        words = [w for w in clean_text(query).lower().split() if w]
+        if not words:
+            return [], 0
+        conds = []
+        for w in words:
+            pat = re.escape(w)
+            conds.append({"$or": [
+                {"file_name": {"$regex": pat, "$options": "i"}},
+                {"caption": {"$regex": pat, "$options": "i"}},
+            ]})
+        flt = {"$and": conds}
+        try:
+            docs = await shard.col.find(flt).limit(limit).to_list(length=limit)
+            count = await shard.col.count_documents(flt, limit=config.MAX_RESULTS)
+            return docs, count
+        except Exception as e:
+            logger.error(f"File DB {shard.number}: search failed: {e}")
+            return [], 0
+
+    async def search_files(self, query: str, offset: int = 0, limit: int = 10):
+        if not self._ready:
+            await self.init()
+        await self._usable()
+        online = [s for s in self.shards if s.online]
+        if not online:
+            return [], 0
+        results = await asyncio.gather(*(self._search_one(s, query, offset + limit) for s in online))
+        merged = [d for docs, _ in results for d in docs]
+        total = min(sum(c for _, c in results), config.MAX_RESULTS)
+        return merged[offset:offset + limit], total
+
+    async def get_file(self, _id: str):
+        online = [s for s in self.shards if s.online]
+
+        async def one(shard):
             try:
-                regex = re.compile(raw_pattern, flags=re.IGNORECASE)
-            except:
-                regex = query
-            
-            cursor2 = second_collection.find({'file_name': regex}).sort('created_at', -1)
-            results2 = await cursor2.to_list(length=None)
-            results.extend(results2)
-    
-    return results
+                return await shard.col.find_one({"_id": _id})
+            except Exception:
+                return None
+
+        for doc in await asyncio.gather(*(one(s) for s in online)):
+            if doc:
+                return doc
+        return None
+
+    async def delete_file(self, _id: str) -> bool:
+        deleted = False
+        for s in self.shards:
+            if not s.online:
+                continue
+            try:
+                res = await s.col.delete_one({"_id": _id})
+                if res.deleted_count:
+                    deleted = True
+            except Exception:
+                pass
+        return deleted
+
+    async def count_files(self) -> int:
+        if not self._ready:
+            await self.init()
+
+        async def count(shard):
+            if not shard.online:
+                return 0
+            try:
+                return await shard.col.estimated_document_count()
+            except Exception:
+                return 0
+
+        return sum(await asyncio.gather(*(count(s) for s in self.shards)))
+
+    async def get_stats(self):
+        if not self._ready:
+            await self.init()
+        await asyncio.gather(*(self._refresh(s, force=True) for s in self.shards))
+
+        async def count(shard):
+            if not shard.online:
+                return 0
+            try:
+                return await shard.col.estimated_document_count()
+            except Exception:
+                return 0
+
+        counts = await asyncio.gather(*(count(s) for s in self.shards))
+        rows = []
+        for shard, files in zip(self.shards, counts):
+            if not shard.online:
+                status = "offline"
+            elif shard.full:
+                status = "full"
+            else:
+                status = "online"
+            rows.append({
+                "number": shard.number,
+                "status": status,
+                "files": files,
+                "size": shard.size,
+                "limit": self.limit,
+                "free": max(0, self.limit - shard.size),
+                "percent": (shard.size / self.limit * 100) if self.limit else 0,
+            })
+        return rows
 
 
-async def delete_files(query):
-    """Delete files matching query from both databases"""
-    query = query.strip()
-    if not query:
-        raw_pattern = '.'
-    elif ' ' not in query:
-        raw_pattern = r'(\b|[\.\+\-_])' + re.escape(query) + r'(\b|[\.\+\-_])'
-    else:
-        raw_pattern = query.replace(' ', r'.*[\s\.\+\-_]')
-    
-    try:
-        regex = re.compile(raw_pattern, flags=re.IGNORECASE)
-    except:
-        regex = query
-        
-    filter_query = {'file_name': regex}
-    
-    result1 = await collection.delete_many(filter_query)
-    total_deleted = result1.deleted_count
-    
-    if SECOND_FILES_DATABASE_URL and second_collection is not None:
-        result2 = await second_collection.delete_many(filter_query)
-        total_deleted += result2.deleted_count
-    
-    if total_deleted:
-        logger.info(f"🗑️ Deleted {total_deleted} files matching: {query}")
-    
-    return total_deleted
+filedb = FileDB()
 
 
-async def get_file_details(file_id):
-    """Get file details by ID from either database"""
-    file_details = await collection.find_one({'_id': file_id})
-    if not file_details and SECOND_FILES_DATABASE_URL and second_collection is not None:
-        file_details = await second_collection.find_one({'_id': file_id})
-    return file_details
+async def save_file(media, source: str = ""):
+    return await filedb.save_file(media, source)
 
 
 def encode_file_id(s: bytes) -> str:
-    """Encode file ID for storage"""
     r = b""
     n = 0
     for i in s + bytes([22]) + bytes([4]):
@@ -438,30 +403,68 @@ def encode_file_id(s: bytes) -> str:
     return base64.urlsafe_b64encode(r).decode().rstrip("=")
 
 
+def encode_file_ref(file_ref: bytes) -> str:
+    return base64.urlsafe_b64encode(file_ref).decode().rstrip("=")
+
+
 def unpack_new_file_id(new_file_id):
-    """Decode Telegram file ID to get actual file ID"""
     decoded = FileId.decode(new_file_id)
-    file_id = encode_file_id(
-        pack(
-            "<iiqq",
-            int(decoded.file_type),
-            decoded.dc_id,
-            decoded.media_id,
-            decoded.access_hash
-        )
-    )
-    return file_id
+    packed = encode_file_id(pack("<iiqq", int(decoded.file_type), decoded.dc_id,
+                                  decoded.media_id, decoded.access_hash))
+    return packed, encode_file_ref(decoded.file_reference)
 
 
-# Export for other modules
-__all__ = [
-    'setup_database',
-    'save_file',
-    'get_search_results',
-    'get_all_search_results',
-    'delete_files',
-    'get_file_details',
-    'db_count_documents',
-    'second_db_count_documents',
-    'init_indexes'
-]
+# ---- Compatibility wrappers for the main repo ----
+async def get_file_details(file_id):
+    return await filedb.get_file(file_id)
+
+
+async def get_search_results(query, max_results=10, offset=0, lang=None, qual=None,
+                            episode=None, season=None, fast=False, return_time=False):
+    docs, total = await filedb.search_files(query, offset=offset, limit=max_results)
+    next_offset = offset + max_results
+    if next_offset >= total:
+        next_offset = ''
+    return docs, next_offset, total
+
+
+async def get_all_search_results(query):
+    docs, _ = await filedb.search_files(query, offset=0, limit=config.MAX_RESULTS)
+    return docs
+
+
+async def delete_files(query):
+    deleted = 0
+    for s in filedb.shards:
+        if not s.online:
+            continue
+        try:
+            res = await s.col.delete_many({"file_name": {"$regex": re.escape(query), "$options": "i"}})
+            deleted += res.deleted_count
+        except Exception:
+            pass
+    return deleted
+
+
+async def db_count_documents():
+    return await filedb.count_files()
+
+
+async def second_db_count_documents():
+    return 0
+
+
+async def init_indexes():
+    for s in filedb.shards:
+        if not s.online:
+            continue
+        try:
+            await s.col.create_index([("file_name", TEXT), ("caption", TEXT)], name="file_name_caption_text")
+            await s.col.create_index([("created_at", ASCENDING)])
+        except Exception:
+            pass
+
+
+async def setup_database():
+    await filedb.init()
+    await init_indexes()
