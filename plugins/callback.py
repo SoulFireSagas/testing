@@ -44,7 +44,7 @@ from plugins.pm_filter import (
     handle_pm_quality, handle_pm_qual_search, build_pagination_buttons,
     build_file_links, handle_pagination, get_available_languages,
     get_available_qualities, apply_filters, build_result_message,
-    spell_search_callback, send_request_callback, not_there_callback, auto_filter
+    send_request_callback, not_there_callback, auto_filter
 )
 
 
@@ -104,12 +104,6 @@ async def master_callback(client: Client, query: CallbackQuery):
             await handle_pm_qual_search(client, query, parts)
         return
     
-    # Spell check suggestion handler
-    if data.startswith("spell|"):
-        parts = data.split("|")
-        if len(parts) >= 2:
-            await spell_search_callback(client, query, parts)
-        return
     
     # Send request handler
     if data.startswith("send_request|"):
