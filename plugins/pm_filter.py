@@ -1,48 +1,81 @@
+# plugins/pm_filter.py
 import asyncio
-import re
+import html
+import logging
 import math
 import time
-import logging
 from time import time as time_now
-from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
-from pyrogram import Client, filters, enums
-from pyrogram.errors import MessageNotModified
-from Script import script
-from info import TUTORIAL, SHORTLINK_API, SHORTLINK_URL, SECOND_FILES_DATABASE_URL, ADMINS, MAX_BTN, DELETE_TIME, FILMS_LINK, LOG_CHANNEL, SUPPORT_GROUP, SUPPORT_LINK, UPDATES_LINK, LANGUAGES, QUALITY, UPDATE_CHANNEL_URL
-from utils import is_premium, get_size, is_subscribed, is_check_admin, get_wish, get_shortlink, get_readable_time, temp, get_settings, save_settings, auto_delete_message
-from database.users_chats_db import db
-from database.ia_filterdb import get_search_results, get_all_search_results, delete_files, db_count_documents, second_db_count_documents
-from urllib.parse import quote_plus
 
-logging.basicConfig(level=logging.INFO)
+from pyrogram import Client, enums, filters
+from pyrogram.errors import MessageNotModified
+from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
+
+import config
+from info import LANGUAGES, QUALITY, MAX_BTN, DELETE_TIME, LOG_CHANNEL, FILMS_LINK, SUPPORT_GROUP
+from utils import get_size, temp
+from database.users_chats_db import db
+from database.ia_filterdb import get_all_search_results
+
 logger = logging.getLogger(__name__)
 
-EMOJI_PATTERN = re.compile(
-    r"["
-    r"\U0001F600-\U0001F64F"
-    r"\U0001F300-\U0001F5FF"
-    r"\U0001F680-\U0001F6FF"
-    r"\U0001F1E0-\U0001F1FF"
-    r"\U00002702-\U000027B0"
-    r"\U0001F900-\U0001F9FF"
-    r"\u200d\u2640-\u2642"
-    r"]+", flags=re.UNICODE
-)
+# ---------------------------------------------------------------------------
+# State
+# ---------------------------------------------------------------------------
+ALL_FILES = {}        # key -> full result list
+FILTERED_FILES = {}   # key -> currently filtered list
+BUTTONS = {}          # key -> display query
+SELECT = {}           # key -> {"type": "lang"|"qual"|None, "value": str|None}
+SEARCH_TIME = {}      # key -> float seconds
+OWNER = {}            # key -> user id that owns this search
+EXPIRY = {}           # key -> expiry timestamp (for cleanup)
 
-BUTTONS = {}
-CAP = {}
-ALL_FILES = {}
-FILTERED_FILES = {}
-SELECT = {}
-QUERY_CACHE = {}
-SEARCH_TIME = {}
+STATE_TTL = 3600      # seconds a search stays in memory
 
-def parse_search_query(query):
+MAX_BTN = int(MAX_BTN)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def _cleanup_expired():
+    now = time.time()
+    for k in list(EXPIRY.keys()):
+        if EXPIRY[k] < now:
+            for d in (ALL_FILES, FILTERED_FILES, BUTTONS, SELECT, SEARCH_TIME, OWNER, EXPIRY):
+                d.pop(k, None)
+
+
+def _touch(key):
+    EXPIRY[key] = time.time() + STATE_TTL
+
+
+def _is_bad_message(message):
+    if message.forward_date or message.forward_from or message.forward_from_chat:
+        return True
+    if message.entities:
+        for entity in message.entities:
+            if entity.type in (
+                enums.MessageEntityType.URL,
+                enums.MessageEntityType.TEXT_LINK,
+                enums.MessageEntityType.MENTION,
+            ):
+                return True
+    text = message.text or ""
+    # emoji quick check
+    for ch in text:
+        if ord(ch) > 0x1F000:
+            return True
+    return False
+
+
+def _parse_query(query: str) -> dict:
     original = query
     year = None
     language = None
     quality = None
     main_title = query
+
+    import re
     year_match = re.search(r'\b(19|20)\d{2}\b', main_title)
     if year_match:
         year = year_match.group()
@@ -67,334 +100,357 @@ def parse_search_query(query):
         display_parts.append(quality.upper())
     display_search = " ".join(display_parts) if display_parts else original
     return {
-        'title': main_title,
-        'year': year,
-        'language': language,
-        'quality': quality,
-        'original': original,
-        'display': display_search
+        "title": main_title,
+        "year": year,
+        "language": language,
+        "quality": quality,
+        "original": original,
+        "display": display_search,
     }
 
-def is_bad_message(message):
-    if message.forward_date or message.forward_from or message.forward_from_chat:
-        return True
-    if message.entities:
-        for entity in message.entities:
-            if entity.type in [enums.MessageEntityType.URL, enums.MessageEntityType.TEXT_LINK, enums.MessageEntityType.MENTION]:
-                return True
-    text = message.text or ""
-    if EMOJI_PATTERN.search(text):
+
+def _file_matches(file_doc: dict, value: str, kind: str) -> bool:
+    fname = (file_doc.get("file_name") or "").lower()
+    if kind == "lang":
+        return value.lower() in fname
+    return value.lower() in fname
+
+
+def _available(files, kind: str) -> list[tuple[str, int]]:
+    """Return [(value, count)] for values present in files."""
+    pool = LANGUAGES if kind == "lang" else QUALITY
+    counts = {}
+    for doc in files:
+        fname = (doc.get("file_name") or "").lower()
+        for v in pool:
+            if v.lower() in fname:
+                counts[v.lower()] = counts.get(v.lower(), 0) + 1
+    return sorted(counts.items(), key=lambda x: (-x[1], x[0]))
+
+
+def _apply_filter(key: str) -> None:
+    base = ALL_FILES.get(key, [])
+    sel = SELECT.get(key) or {"type": None, "value": None}
+    if not sel.get("type"):
+        FILTERED_FILES[key] = list(base)
+        return
+    FILTERED_FILES[key] = [d for d in base if _file_matches(d, sel["value"], sel["type"])]
+
+
+def _header(key: str, total_all: int, total_now: int) -> str:
+    query = html.escape(BUTTONS.get(key, ""))
+    sel = SELECT.get(key) or {}
+    if sel.get("type"):
+        return (
+            f"<b>Search:</b> <code>{query}</code>\n"
+            f"<b>Filter:</b> {sel['type'].title()} = <code>{html.escape(str(sel['value']))}</code>\n"
+            f"<b>Total:</b> <code>{total_now}</code> / <code>{total_all}</code>"
+        )
+    return f"<b>Search:</b> <code>{query}</code>\n<b>Total:</b> <code>{total_all}</code>"
+
+
+def _build_markup(key: str, files: list, total_all: int, offset: int, uid: int):
+    rows = []
+    page = files[offset:offset + MAX_BTN]
+
+    # Row 1: filter buttons
+    sel = SELECT.get(key) or {"type": None, "value": None}
+    lang_label = f"🌐 {sel['value'].title()}" if sel.get("type") == "lang" else "🌐 Languages"
+    qual_label = f"🎥 {sel['value'].upper()}" if sel.get("type") == "qual" else "🎥 Quality"
+    rows.append([
+        InlineKeyboardButton(lang_label, callback_data=f"languages|{uid}|{key}|{offset}"),
+        InlineKeyboardButton(qual_label, callback_data=f"quality|{uid}|{key}|{offset}"),
+    ])
+
+    # Rows 2+: results
+    for idx, doc in enumerate(page, start=offset + 1):
+        name = (doc.get("file_name") or "File")[:48]
+        size = get_size(doc.get("file_size") or 0)
+        rows.append([InlineKeyboardButton(
+            f"{idx}. {name} [{size}]",
+            callback_data=f"getfile|{uid}|{key}|{idx - 1}"
+        )])
+
+    # Last row: pagination (and Back to Home if filtered)
+    nav = []
+    if sel.get("type"):
+        nav.append(InlineKeyboardButton("🏠 Back to Home", callback_data=f"home|{uid}|{key}"))
+    if offset > 0:
+        nav.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"next|{uid}|{key}|{max(0, offset - MAX_BTN)}"))
+    total_pages = max(1, math.ceil(max(len(files), 1) / MAX_BTN))
+    current_page = (offset // MAX_BTN) + 1
+    nav.append(InlineKeyboardButton(f"{current_page}/{total_pages}", callback_data="p"))
+    if offset + MAX_BTN < len(files):
+        nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"next|{uid}|{key}|{offset + MAX_BTN}"))
+    if nav:
+        rows.append(nav)
+
+    rows.append([InlineKeyboardButton("❌ Close", callback_data="c")])
+    return InlineKeyboardMarkup(rows)
+
+
+# ---------------------------------------------------------------------------
+# Callback handlers (exported via handle_pm_callback)
+# ---------------------------------------------------------------------------
+async def _render(client, query: CallbackQuery, key: str, offset: int):
+    files = FILTERED_FILES.get(key, [])
+    total_all = len(ALL_FILES.get(key, []))
+    if not files:
+        await query.answer("No results.", show_alert=True)
+        return
+    offset = max(0, min(offset, max(0, len(files) - 1)))
+    text = _header(key, total_all, len(files))
+    markup = _build_markup(key, files, total_all, offset, OWNER.get(key, query.from_user.id))
+    try:
+        await query.message.edit_text(text, reply_markup=markup, parse_mode=enums.ParseMode.HTML, disable_web_page_preview=True)
+        await query.answer()
+    except MessageNotModified:
+        await query.answer()
+    except Exception as e:
+        logger.warning(f"render failed: {e}")
+        await query.answer("Failed to render.", show_alert=True)
+
+
+async def _handle_next(client, query: CallbackQuery, parts: list):
+    _, uid, key, off = parts[0], int(parts[1]), parts[2], int(parts[3])
+    if query.from_user.id != uid:
+        return await query.answer("🔒 Not your search.", show_alert=True)
+    await _render(client, query, key, off)
+
+
+async def _handle_home(client, query: CallbackQuery, parts: list):
+    _, uid, key = parts[0], int(parts[1]), parts[2]
+    if query.from_user.id != uid:
+        return await query.answer("🔒 Not your search.", show_alert=True)
+    SELECT[key] = {"type": None, "value": None}
+    FILTERED_FILES[key] = list(ALL_FILES.get(key, []))
+    await _render(client, query, key, 0)
+
+
+async def _handle_languages(client, query: CallbackQuery, parts: list):
+    _, uid, key, off = parts[0], int(parts[1]), parts[2], int(parts[3])
+    if query.from_user.id != uid:
+        return await query.answer("🔒 Not your search.", show_alert=True)
+    base = ALL_FILES.get(key, [])
+    counts = _available(base, "lang")
+    sel = SELECT.get(key) or {"type": None, "value": None}
+    rows = []
+    any_label = "• Any Language •" if sel.get("type") != "lang" else "Any Language"
+    rows.append([InlineKeyboardButton(any_label, callback_data=f"pick_lang|{uid}|{key}|any")])
+    for i in range(0, len(counts), 2):
+        row = []
+        for v, c in counts[i:i + 2]:
+            label = f"{v.title()} ({c})"
+            if sel.get("type") == "lang" and sel.get("value") == v:
+                label = f"• {label} •"
+            row.append(InlineKeyboardButton(label, callback_data=f"pick_lang|{uid}|{key}|{v}"))
+        rows.append(row)
+    rows.append([InlineKeyboardButton("🏠 Back to Home", callback_data=f"home|{uid}|{key}")])
+    try:
+        await query.message.edit_text(
+            f"<b>🌐 Select Language</b>\nSearch: <code>{html.escape(BUTTONS.get(key, ''))}</code>",
+            reply_markup=InlineKeyboardMarkup(rows),
+            parse_mode=enums.ParseMode.HTML,
+        )
+        await query.answer()
+    except Exception:
+        await query.answer()
+
+
+async def _handle_quality(client, query: CallbackQuery, parts: list):
+    _, uid, key, off = parts[0], int(parts[1]), parts[2], int(parts[3])
+    if query.from_user.id != uid:
+        return await query.answer("🔒 Not your search.", show_alert=True)
+    base = ALL_FILES.get(key, [])
+    counts = _available(base, "qual")
+    sel = SELECT.get(key) or {"type": None, "value": None}
+    rows = []
+    any_label = "• Any Quality •" if sel.get("type") != "qual" else "Any Quality"
+    rows.append([InlineKeyboardButton(any_label, callback_data=f"pick_qual|{uid}|{key}|any")])
+    for i in range(0, len(counts), 2):
+        row = []
+        for v, c in counts[i:i + 2]:
+            label = f"{v.upper()} ({c})"
+            if sel.get("type") == "qual" and sel.get("value") == v:
+                label = f"• {label} •"
+            row.append(InlineKeyboardButton(label, callback_data=f"pick_qual|{uid}|{key}|{v}"))
+        rows.append(row)
+    rows.append([InlineKeyboardButton("🏠 Back to Home", callback_data=f"home|{uid}|{key}")])
+    try:
+        await query.message.edit_text(
+            f"<b>🎥 Select Quality</b>\nSearch: <code>{html.escape(BUTTONS.get(key, ''))}</code>",
+            reply_markup=InlineKeyboardMarkup(rows),
+            parse_mode=enums.ParseMode.HTML,
+        )
+        await query.answer()
+    except Exception:
+        await query.answer()
+
+
+async def _handle_pick_lang(client, query: CallbackQuery, parts: list):
+    _, uid, key, value = parts[0], int(parts[1]), parts[2], parts[3]
+    if query.from_user.id != uid:
+        return await query.answer("🔒 Not your search.", show_alert=True)
+    SELECT[key] = {"type": None, "value": None} if value == "any" else {"type": "lang", "value": value}
+    _apply_filter(key)
+    if not FILTERED_FILES.get(key):
+        await query.answer(f"No files for {value.title()}.", show_alert=True)
+        return
+    await _render(client, query, key, 0)
+
+
+async def _handle_pick_qual(client, query: CallbackQuery, parts: list):
+    _, uid, key, value = parts[0], int(parts[1]), parts[2], parts[3]
+    if query.from_user.id != uid:
+        return await query.answer("🔒 Not your search.", show_alert=True)
+    SELECT[key] = {"type": None, "value": None} if value == "any" else {"type": "qual", "value": value}
+    _apply_filter(key)
+    if not FILTERED_FILES.get(key):
+        await query.answer(f"No files for {value.upper()}.", show_alert=True)
+        return
+    await _render(client, query, key, 0)
+
+
+async def _handle_getfile(client, query: CallbackQuery, parts: list):
+    _, uid, key, idx = parts[0], int(parts[1]), parts[2], int(parts[3])
+    if query.from_user.id != uid:
+        return await query.answer("🔒 Not your search.", show_alert=True)
+    files = FILTERED_FILES.get(key) or ALL_FILES.get(key) or []
+    if idx < 0 or idx >= len(files):
+        return await query.answer("File no longer available.", show_alert=True)
+    doc = files[idx]
+    file_id = doc.get("_id")
+    if not file_id:
+        return await query.answer("Invalid file.", show_alert=True)
+    # Deep link to existing /start handler (keeps force-sub / verify / premium / caption flow)
+    await query.answer(url=f"https://t.me/{temp.U_NAME}?start=file_{query.message.chat.id}_{file_id}")
+
+
+# ---------------------------------------------------------------------------
+# Master entry point for callback.py
+# ---------------------------------------------------------------------------
+async def handle_pm_callback(client, query: CallbackQuery) -> bool:
+    data = query.data or ""
+    if "|" not in data:
+        return False
+    parts = data.split("|")
+    head = parts[0]
+    try:
+        if head == "next":
+            await _handle_next(client, query, parts); return True
+        if head == "home":
+            await _handle_home(client, query, parts); return True
+        if head == "languages":
+            await _handle_languages(client, query, parts); return True
+        if head == "quality":
+            await _handle_quality(client, query, parts); return True
+        if head == "pick_lang":
+            await _handle_pick_lang(client, query, parts); return True
+        if head == "pick_qual":
+            await _handle_pick_qual(client, query, parts); return True
+        if head == "getfile":
+            await _handle_getfile(client, query, parts); return True
+    except Exception as e:
+        logger.error(f"pm callback {head} failed: {e}")
+        try:
+            await query.answer("Error.", show_alert=True)
+        except Exception:
+            pass
         return True
     return False
 
-def build_file_links(files, chat_id, start_num=1):
-    return ''.join([
-        f"<b>\n\n{num}. <a href=https://t.me/{temp.U_NAME}?start=file_{chat_id}_{file['_id']}>[📁 {get_size(file['file_size'])}] {file['file_name']}</a></b>"
-        for num, file in enumerate(files, start=start_num)
-    ])
 
-async def build_pagination_buttons(key, req, offset, total, current_page):
-    btn = []
-    total_pages = max(1, math.ceil(total / MAX_BTN))
-    pagination_row = []
-    if offset >= MAX_BTN:
-        pagination_row.append(InlineKeyboardButton("🔙 Back", callback_data=f"next|{req}|{key}|{offset - MAX_BTN}"))
-    pagination_row.append(InlineKeyboardButton(f"{current_page}/{total_pages}", callback_data="p"))
-    if offset + MAX_BTN < total:
-        pagination_row.append(InlineKeyboardButton("Next ⏭", callback_data=f"next|{req}|{key}|{offset + MAX_BTN}"))
-    if pagination_row:
-        btn.append(pagination_row)
-    current_lang = SELECT.get(key, {}).get('lang', 'any')
-    current_qual = SELECT.get(key, {}).get('qual', 'any')
-    lang_text = "🌐 Languages" if current_lang == 'any' else f"✅ {current_lang.title()}"
-    qual_text = "🎥 Quality" if current_qual == 'any' else f"✅ {current_qual.title()}"
-    btn.append([
-        InlineKeyboardButton(lang_text, callback_data=f"languages|{key}|{req}|{offset}"),
-        InlineKeyboardButton(qual_text, callback_data=f"quality|{key}|{req}|{offset}")
-    ])
-    btn.append([InlineKeyboardButton("❌ Close", callback_data="c")])
-    return btn
+# ---------------------------------------------------------------------------
+# Auto-filter entry (PM + group)
+# ---------------------------------------------------------------------------
+async def auto_filter(client, message, status_msg, start_time=None):
+    _cleanup_expired()
+    query = (message.text or "").strip()
+    if not query:
+        return
+    parsed = _parse_query(query)
 
-async def handle_pagination(files, offset=0, max_results=MAX_BTN):
-    total = len(files)
-    start = offset
-    end = offset + max_results
-    paginated_files = files[start:end]
-    next_offset = end if end < total else 0
-    return paginated_files, next_offset, total
+    started = start_time or time_now()
+    files = await get_all_search_results(parsed["title"] or query)
 
-def get_available_languages(files):
-    available = set()
-    for file in files:
-        fname = file.get('file_name', '').lower()
-        for lang in LANGUAGES:
-            if lang.lower() in fname:
-                available.add(lang.lower())
-    return sorted(available)
-
-def get_available_qualities(files):
-    available = set()
-    for file in files:
-        fname = file.get('file_name', '').lower()
-        for qual in QUALITY:
-            if qual.lower() in fname:
-                available.add(qual.lower())
-    return sorted(available)
-
-def apply_filters(files, lang, qual):
+    # year / language / quality pre-filter (same as before, but only for the parsed hints)
     filtered = []
-    for file in files:
-        fname = file.get('file_name', '').lower()
-        lang_ok = lang == 'any' or lang.lower() in fname
-        qual_ok = qual == 'any' or qual.lower() in fname
-        if lang_ok and qual_ok:
-            filtered.append(file)
-    return filtered
+    for doc in files:
+        fname = (doc.get("file_name") or "").lower()
+        if parsed["year"] and parsed["year"] not in fname:
+            continue
+        if parsed["language"] and parsed["language"] not in fname:
+            continue
+        if parsed["quality"] and parsed["quality"] not in fname:
+            continue
+        filtered.append(doc)
+    if filtered:
+        files = filtered
 
-async def build_result_message(search, files, offset, total, key, req, chat_id, user_mention, time_taken):
-    files_link = build_file_links(files, chat_id, offset + 1)
-    current_page = (offset // MAX_BTN) + 1
-    total_pages = max(1, math.ceil(total / MAX_BTN))
-    cap = f"<b><blockquote expandable>👋 ʜᴇʏ {user_mention},\n\n🍿 ʏᴏᴜʀ sᴇᴀʀᴄʜ  ⋟ {search}\n🎯 sʜᴏᴡɴ ɪɴ  ⋟ {time_taken} sᴇᴄᴏɴᴅs</blockquote></b>"
-    pagination_row = []
-    if offset >= MAX_BTN:
-        pagination_row.append(InlineKeyboardButton("🔙 Back", callback_data=f"next|{req}|{key}|{offset - MAX_BTN}"))
-    pagination_row.append(InlineKeyboardButton(f"{current_page}/{total_pages}", callback_data="p"))
-    if offset + MAX_BTN < total:
-        pagination_row.append(InlineKeyboardButton("Next ⏭", callback_data=f"next|{req}|{key}|{offset + MAX_BTN}"))
-    btn = [pagination_row] if pagination_row else []
-    current_lang = SELECT.get(key, {}).get('lang', 'any')
-    current_qual = SELECT.get(key, {}).get('qual', 'any')
-    lang_text = "🌐 Languages" if current_lang == 'any' else f"✅ {current_lang.title()}"
-    qual_text = "🎥 Quality" if current_qual == 'any' else f"✅ {current_qual.title()}"
-    btn.append([
-        InlineKeyboardButton(lang_text, callback_data=f"languages|{key}|{req}|{offset}"),
-        InlineKeyboardButton(qual_text, callback_data=f"quality|{key}|{req}|{offset}")
-    ])
-    btn.append([InlineKeyboardButton("❌ Close", callback_data="c")])
-    
-    return cap + files_link, btn
-
-async def handle_pm_next_page(client: Client, query: CallbackQuery, parts: list):
-    if len(parts) < 4:
+    if not files:
+        try:
+            await client.send_message(
+                LOG_CHANNEL,
+                f"#No_Result\nRequester: {message.from_user.mention if message.from_user else 'anon'}\n"
+                f"User ID: {message.from_user.id if message.from_user else 0}\nContent: {query}"
+            )
+        except Exception:
+            pass
+        try:
+            await status_msg.edit_text("❌ No results found.")
+        except Exception:
+            pass
         return
-    req = parts[1]
-    key = parts[2]
-    offset = int(parts[3])
-    if int(req) != query.from_user.id:
-        return await query.answer("🔒 Not your search results!", show_alert=True)
-    full_files = FILTERED_FILES.get(key, [])
-    if not full_files:
-        return await query.answer("⚠️ No more results! Please send new search.", show_alert=True)
-    paginated_files, next_offset, total = await handle_pagination(full_files, offset)
-    if not paginated_files:
-        return await query.answer("❌ No more files on this page!", show_alert=True)
-    search = BUTTONS.get(key, "Unknown")
-    time_taken = SEARCH_TIME.get(key, 0)
-    user_mention = query.from_user.mention
-    content, btn = await build_result_message(
-        search, paginated_files, offset, total, key, req, query.message.chat.id, 
-        user_mention, time_taken
-    )
+
+    key = f"{message.chat.id}-{message.id}-{int(time_now() * 1000)}"
+    uid = message.from_user.id if message.from_user else 0
+
+    ALL_FILES[key] = files
+    FILTERED_FILES[key] = list(files)
+    BUTTONS[key] = parsed["display"]
+    SELECT[key] = {"type": None, "value": None}
+    SEARCH_TIME[key] = round(time_now() - started, 2)
+    OWNER[key] = uid
+    _touch(key)
+
+    total_all = len(files)
+    text = _header(key, total_all, total_all)
+    markup = _build_markup(key, files, total_all, 0, uid)
     try:
-        await query.message.edit(content, reply_markup=InlineKeyboardMarkup(btn), disable_web_page_preview=True, parse_mode=enums.ParseMode.HTML)
-        await query.answer()
+        sent = await status_msg.edit_text(
+            text, reply_markup=markup, parse_mode=enums.ParseMode.HTML, disable_web_page_preview=True
+        )
+        if DELETE_TIME > 0:
+            asyncio.create_task(_auto_delete(sent, DELETE_TIME))
     except MessageNotModified:
-        await query.answer("📄 Already on this page!", show_alert=True)
+        pass
     except Exception as e:
-        logger.error(f"Next page error: {e}")
-        await query.answer("❌ Error loading page!", show_alert=True)
+        logger.error(f"auto_filter render failed: {e}")
 
-async def handle_pm_languages(client: Client, query: CallbackQuery, parts: list):
-    if len(parts) < 4:
-        return
-    key = parts[1]
-    req = parts[2]
-    offset = parts[3]
-    if int(req) != query.from_user.id:
-        return await query.answer("🔒 Not your search results!", show_alert=True)
-    current_files = FILTERED_FILES.get(key, [])
-    if not current_files:
-        current_files = ALL_FILES.get(key, [])
-    if not current_files:
-        return await query.answer("⚠️ Search expired! Send new request.", show_alert=True)
-    available_langs = get_available_languages(current_files)
-    current_lang = SELECT.get(key, {}).get('lang', 'any')
-    btn = []
-    any_text = "🌐 Any Language"
-    if current_lang == 'any':
-        any_text = "• " + any_text + " •"
-    btn.append([InlineKeyboardButton(any_text, callback_data=f"pick_lang|any|{key}|{req}")])
-    for i in range(0, len(available_langs) - 1, 2):
-        l1 = available_langs[i]
-        l2 = available_langs[i+1]
-        text1 = l1.title()
-        text2 = l2.title()
-        if current_lang == l1:
-            text1 = "•  " + text1 + " •"
-        if current_lang == l2:
-            text2 = "•  " + text1 + " •"
-        btn.append([
-            InlineKeyboardButton(text1, callback_data=f"pick_lang|{l1}|{key}|{req}"),
-            InlineKeyboardButton(text2, callback_data=f"pick_lang|{l2}|{key}|{req}")
-        ])
-    if len(available_langs) % 2 != 0:
-        last = available_langs[-1]
-        text = last.title()
-        if current_lang == last:
-            text = "•  " + text + " •"
-        btn.append([InlineKeyboardButton(text, callback_data=f"pick_lang|{last}|{key}|{req}")])
-    btn.append([InlineKeyboardButton("🔙 Back To Resuts", callback_data=f"next|{req}|{key}|{offset}")])
-    await query.message.edit(f"<b>🌐 Select Language for: {BUTTONS.get(key, 'Unknown')}</b>", reply_markup=InlineKeyboardMarkup(btn))
-    await query.answer()
 
-async def handle_pm_lang_search(client: Client, query: CallbackQuery, parts: list):
-    if len(parts) < 4:
-        return
-    lang = parts[1]
-    key = parts[2]
-    req = parts[3]
-    if int(req) != query.from_user.id:
-        return await query.answer("🔒 Not your search results!", show_alert=True)
-    all_files = ALL_FILES.get(key, [])
-    if not all_files:
-        return await query.answer("⚠️ Search expired! Send new request.", show_alert=True)
-    if key not in SELECT:
-        SELECT[key] = {'lang': 'any', 'qual': 'any'}
-    SELECT[key]['lang'] = lang
-    current_qual = SELECT[key].get('qual', 'any')
-    if lang == 'any':
-        filtered = apply_filters(all_files, 'any', current_qual)
-    else:
-        filtered = apply_filters(all_files, lang, current_qual)
-    if not filtered:
-        await query.answer(f"😕 No {lang.title() if lang != 'any' else ''}language files found!", show_alert=True)
-        return
-    FILTERED_FILES[key] = filtered
-    paginated_files, next_offset, total = await handle_pagination(filtered, 0)
-    search = BUTTONS.get(key, "Unknown")
-    time_taken = SEARCH_TIME.get(key, 0)
-    user_mention = query.from_user.mention
-    content, btn = await build_result_message(
-        search, paginated_files, 0, total, key, req, query.message.chat.id,
-        user_mention, time_taken
-    )
+async def _auto_delete(message, delay: int):
+    await asyncio.sleep(delay)
     try:
-        await query.message.edit(content, reply_markup=InlineKeyboardMarkup(btn), disable_web_page_preview=True, parse_mode=enums.ParseMode.HTML)
-        if lang != 'any':
-            await query.answer(f"✅ Showing {lang.title()} language files")
-        else:
-            await query.answer(f"✅ Showing all languages")
-    except MessageNotModified:
-        await query.answer("Already on this page!")
+        await message.delete()
+    except Exception:
+        pass
 
-async def handle_pm_quality(client: Client, query: CallbackQuery, parts: list):
-    if len(parts) < 4:
-        return
-    key = parts[1]
-    req = parts[2]
-    offset = parts[3]
-    if int(req) != query.from_user.id:
-        return await query.answer("🔒 Not your search results!", show_alert=True)
-    current_files = FILTERED_FILES.get(key, [])
-    if not current_files:
-        current_files = ALL_FILES.get(key, [])
-    if not current_files:
-        return await query.answer("⚠️ Search expired! Send new request.", show_alert=True)
-    available_quals = get_available_qualities(current_files)
-    current_qual = SELECT.get(key, {}).get('qual', 'any')
-    btn = []
-    any_text = "🎞 Any Quality"
-    if current_qual == 'any':
-        any_text = "• " + any_text + " •"
-    btn.append([InlineKeyboardButton(any_text, callback_data=f"pick_qual|any|{key}|{req}")])
-    for i in range(0, len(available_quals) - 1, 2):
-        q1 = available_quals[i]
-        q2 = available_quals[i+1]
-        text1 = q1.upper()
-        text2 = q2.upper()
-        if current_qual == q1:
-            text1 = "•  " + text1 + " •"
-        if current_qual == q2:
-            text2 = "•  " + text1 + " •"
-        btn.append([
-            InlineKeyboardButton(text1, callback_data=f"pick_qual|{q1}|{key}|{req}"),
-            InlineKeyboardButton(text2, callback_data=f"pick_qual|{q2}|{key}|{req}")
-        ])
-    if len(available_quals) % 2 != 0:
-        last = available_quals[-1]
-        text = last.upper()
-        if current_qual == last:
-            text = "•  " + text + " •"
-        btn.append([InlineKeyboardButton(text, callback_data=f"pick_qual|{last}|{key}|{req}")])
-    btn.append([InlineKeyboardButton("🔙 Back To Resuts", callback_data=f"next|{req}|{key}|{offset}")])
-    await query.message.edit(f"<b>🎥 Select Quality for: {BUTTONS.get(key, 'Unknown')}</b>", reply_markup=InlineKeyboardMarkup(btn))
-    await query.answer()
 
-async def handle_pm_qual_search(client: Client, query: CallbackQuery, parts: list):
-    if len(parts) < 4:
-        return
-    qual = parts[1]
-    key = parts[2]
-    req = parts[3]
-    if int(req) != query.from_user.id:
-        return await query.answer("🔒 Not your search results!", show_alert=True)
-    all_files = ALL_FILES.get(key, [])
-    if not all_files:
-        return await query.answer("⚠️ Search expired! Send new request.", show_alert=True)
-    if key not in SELECT:
-        SELECT[key] = {'lang': 'any', 'qual': 'any'}
-    SELECT[key]['qual'] = qual
-    current_lang = SELECT[key].get('lang', 'any')
-    if qual == 'any':
-        filtered = apply_filters(all_files, current_lang, 'any')
-    else:
-        filtered = apply_filters(all_files, current_lang, qual)
-    if not filtered:
-        await query.answer(f"😕 No {qual.upper() if qual != 'any' else ''}quality files found!", show_alert=True)
-        return
-    FILTERED_FILES[key] = filtered
-    paginated_files, next_offset, total = await handle_pagination(filtered, 0)
-    search = BUTTONS.get(key, "Unknown")
-    time_taken = SEARCH_TIME.get(key, 0)
-    user_mention = query.from_user.mention
-    content, btn = await build_result_message(
-        search, paginated_files, 0, total, key, req, query.message.chat.id,
-        user_mention, time_taken
-    )
-    try:
-        await query.message.edit(content, reply_markup=InlineKeyboardMarkup(btn), disable_web_page_preview=True, parse_mode=enums.ParseMode.HTML)
-        if qual != 'any':
-            await query.answer(f"✅ Showing {qual.upper()} quality files")
-        else:
-            await query.answer(f"✅ Showing all qualities")
-    except MessageNotModified:
-        await query.answer("Already on this page!")
-
+# ---------------------------------------------------------------------------
+# Message handlers
+# ---------------------------------------------------------------------------
 @Client.on_message(filters.private & filters.text & filters.incoming)
 async def pm_search(client, message):
     if message.text.startswith("/"):
         return
-    if is_bad_message(message):
+    if _is_bad_message(message):
         return
     stg = await db.get_bot_sttgs()
-    if not stg.get('PM_SEARCH'):
+    if not stg.get("PM_SEARCH"):
         return
-    if message.from_user.id in ADMINS:
-        s = await message.reply(f"<b>🔍 Searching for `{message.text}`...</b>")
-        await auto_filter(client, message, s)
-    else:
-        files = await get_all_search_results(message.text)
-        total = len(files)
-        btn = [[InlineKeyboardButton("🗂 JOIN GROUP 🗂", url=FILMS_LINK)]]
-        msg = await message.reply(f'<b>🤗 Total <code>{total}</code> results found.\n\nJoin our group to get files!</b>', reply_markup=InlineKeyboardMarkup(btn))
-        if DELETE_TIME > 0:
-            await asyncio.sleep(DELETE_TIME)
-            try:
-                await msg.delete()
-                await message.delete()
-            except:
-                pass
+    s = await message.reply_text(f"<b>🔍 Searching for <code>{html.escape(message.text)}</code>...</b>")
+    await auto_filter(client, message, s)
+
 
 @Client.on_message(filters.group & filters.text & filters.incoming)
 async def group_search(client, message):
@@ -402,201 +458,36 @@ async def group_search(client, message):
     user_id = message.from_user.id if message.from_user else 0
     if not user_id:
         return
-    is_admin = await is_check_admin(client, chat_id, user_id)
-    if not is_admin and is_bad_message(message):
-        return
     if message.text.startswith("/"):
         return
     stg = await db.get_bot_sttgs()
     grp = await db.get_chat(chat_id) or await db.add_chat(chat_id, message.chat.title)
-    if stg.get('AUTO_FILTER') and grp.get('auto_filter', True):
-        query = message.text
-        if chat_id == SUPPORT_GROUP:
-            files = await get_all_search_results(query)
-            if files:
-                await message.reply(f"<b>{len(files)} results available!</b>", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("GET FILES HERE", url=FILMS_LINK)]]))
-            return
-        if '#request' in query.lower():
+    if not (stg.get("AUTO_FILTER") and grp.get("auto_filter", True)):
+        return
+    query = message.text.strip()
+
+    if chat_id == SUPPORT_GROUP:
+        files = await get_all_search_results(query)
+        if files:
+            await message.reply(
+                f"<b>{len(files)} results available!</b>",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("GET FILES HERE", url=FILMS_LINK)]])
+            )
+        return
+
+    if "#request" in query.lower():
+        try:
             await client.send_message(LOG_CHANNEL, f"#REQUEST\n👤 {message.from_user.mention}\n💬 {query}")
-            await message.reply("<b>Request sent to admins!</b>")
-            return
-        s = await message.reply(f"<b>🔍 Searching...</b>")
-        await auto_filter(client, message, s, start_time=time_now())
+        except Exception:
+            pass
+        await message.reply("<b>Request sent to admins!</b>")
+        return
 
-async def spell_search_callback(client, query, parts):
-    title = parts[1]
-    year = parts[2] if len(parts) > 2 else ""
-    search = f"{title} {year}".strip()
-    user_name = query.from_user.first_name
-    files = await get_all_search_results(title)
-    if files:
-        class FakeMsg:
-            def __init__(self, text, user, chat):
-                self.text = text
-                self.from_user = user
-                self.chat = chat
-                self.id = 0
-                self.message_id = 0
-            def reply(self, *args, **kwargs):
-                pass
-            def delete(self):
-                pass
-        fake = FakeMsg(search, query.from_user, query.message.chat)
-        s = await query.message.edit(f"🔍 Searching for '{search}'...")
-        await auto_filter(client, fake, s)
-    else:
-        encoded_search = quote_plus(search)
-        btn = [[InlineKeyboardButton("📝 Send Request", callback_data=f"send_request|{title}|{year}"), InlineKeyboardButton("🔎 Google Search", url=f"https://www.google.com/search?q={encoded_search}")]]
-        await query.message.edit(text=script.NOT_IN_DATABASE_TXT.format(user_name, search), reply_markup=InlineKeyboardMarkup(btn))
-        await query.answer() 
-    await auto_delete_message(query.message, 300)
+    s = await message.reply_text("<b>🔍 Searching...</b>")
+    await auto_filter(client, message, s)
 
 
-async def send_request_callback(client, query, parts):
-    if len(parts) == 2:
-        search = parts[1]
-        title = search
-        year = ""
-    else:
-        title = parts[1]
-        year = parts[2] if len(parts) > 2 else ""
-        search = f"{title} {year}".strip()
-    
-    user_name = query.from_user.first_name
-    
-    try:
-        await client.send_message(
-            LOG_CHANNEL,
-            f"#MovieRequest\n\n"
-            f"👤 **User:** {query.from_user.mention}\n"
-            f"🆔 **User ID:** `{query.from_user.id}`\n"
-            f"🎬 **Movie:** `{title}`\n"
-            f"📅 **Year:** `{year if year else 'N/A'}`\n"
-            f"🔗 **Source:** User Request"
-        )
-        
-        await query.message.edit(text=script.REQUEST_SENT_TXT.format(user_name, search),reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Close", callback_data="c")]]))
-        await query.answer("Request sent to owner!", show_alert=True)
-        
-    except Exception as e:
-        logger.error(f"Send request error: {e}")
-        await query.answer("Failed to send request!", show_alert=True)
-    await auto_delete_message(query.message, 300)
-
-
-async def not_there_callback(client, query, parts):
-    try:
-        user_search = parts[1] if len(parts) > 1 else ""
-        user_name = query.from_user.first_name
-        encoded_search = quote_plus(user_search)
-        btn = [[
-            InlineKeyboardButton("📝 Send Request", callback_data=f"send_request|{user_search}"),
-            InlineKeyboardButton("🔎 Google Search", url=f"https://www.google.com/search?q={encoded_search}")
-        ]]
-        await query.message.edit(text=script.NOT_THERE_TXT.format(user_name, user_search), reply_markup=InlineKeyboardMarkup(btn))
-        await query.answer()
-        await auto_delete_message(query.message, 300)
-    except:
-        logger.error(f"Not There callback error: {e}")
-        await query.answer("Something went wrong!", show_alert=True)
-
-async def auto_filter(client, msg, s, spoll=False, start_time=None):
-    if not spoll:
-        message = msg
-        original_search = message.text.strip()
-        settings = await get_settings() if message.chat.type in [enums.ChatType.GROUP, enums.ChatType.SUPERGROUP] else await get_settings()
-        parsed = parse_search_query(original_search)
-        if parsed['title']:
-            cache_key = parsed['title'].lower()
-            if cache_key in QUERY_CACHE:
-                files = QUERY_CACHE[cache_key]
-            else:
-                files = await get_all_search_results(parsed['title'])
-                QUERY_CACHE[cache_key] = files
-        else:
-            files = await get_all_search_results("")
-        if not files:
-            await client.send_message(LOG_CHANNEL, f"#No_Result\n\nRequester: {message.from_user.mention}\nUser ID: {message.from_user.id}\nContent: {original_search}")
-            await advantage_spell_chok(message, s)
-            return
-        filtered_files = []
-        for file in files:
-            fname = file.get('file_name', '').lower()
-            match = True
-            if parsed['year'] and parsed['year'] not in fname:
-                match = False
-            if match and parsed['language'] and parsed['language'] not in fname:
-                match = False
-            if match and parsed['quality'] and parsed['quality'] not in fname:
-                match = False
-            if match:
-                filtered_files.append(file)
-        if not filtered_files and (parsed['year'] or parsed['language'] or parsed['quality']):
-            missing = []
-            if parsed['year']:
-                missing.append(f"year {parsed['year']}")
-            if parsed['language']:
-                missing.append(f"language {parsed['language']}")
-            if parsed['quality']:
-                missing.append(f"quality {parsed['quality']}")
-            await s.edit(f"⚠️ No files found with {', '.join(missing)}. Showing all results for '{parsed['title'] or 'recent files'}'.")
-            await asyncio.sleep(3)
-            filtered_files = files
-        files = filtered_files
-        if not files:
-            await s.edit(f"❌ No results found for '{parsed['title'] or original_search}'")
-            return
-        start_time = start_time or time_now()
-        time_taken = round(time_now() - start_time, 2)
-    else:
-        message = msg.message.reply_to_message
-        original_search, files = spoll
-        parsed = parse_search_query(original_search)
-        time_taken = SEARCH_TIME.get(list(SEARCH_TIME.keys())[-1] if SEARCH_TIME else 0, 0)
-    key = f"{message.chat.id}-{message.id}-{int(time_now() * 1000)}"
-    ALL_FILES[key] = files
-    FILTERED_FILES[key] = files.copy()
-    BUTTONS[key] = parsed['display']
-    initial_lang = parsed['language'] if parsed['language'] else 'any'
-    initial_qual = parsed['quality'] if parsed['quality'] else 'any'
-    SELECT[key] = {'lang': initial_lang, 'qual': initial_qual}
-    SEARCH_TIME[key] = time_taken
-    paginated_files, next_offset, total = await handle_pagination(files, 0)
-    req = message.from_user.id if message.from_user else 0
-    user_mention = message.from_user.mention if message.from_user else 'ᴀɴᴏɴʏᴍᴏᴜs'
-    content, btn = await build_result_message(parsed['display'], paginated_files, 0, total, key, req, message.chat.id, user_mention, time_taken)
-    try:
-        k = await s.edit(content, reply_markup=InlineKeyboardMarkup(btn), disable_web_page_preview=True, parse_mode=enums.ParseMode.HTML)
-        if settings.get("auto_delete", False):
-            await auto_delete_message(k, DELETE_TIME)
-                
-    except MessageNotModified:
-        k = s
-    except Exception as e:
-        logger.error(f"Auto filter error: {e}")
-        await s.edit(f"❌ Error displaying results: {e}")
-
-
-async def advantage_spell_chok(message, s):
-    search = message.text
-    google_search = quote_plus(search)
-    user_name = message.from_user.first_name
-    
-    btn = [
-        [InlineKeyboardButton("📝 Send Request", callback_data=f"send_request|{search}")],
-        [InlineKeyboardButton("🔎 Google Search", url=f"https://www.google.com/search?q={google_search}")]
-    ]
-    k = await s.edit(text=script.NOT_IN_DATABASE_TXT.format(user_name, search),reply_markup=InlineKeyboardMarkup(btn))
-
-    await auto_delete_message(k, 300)
-
-#_______________________________________________________________________________
 __all__ = [
-    'BUTTONS', 'CAP', 'ALL_FILES', 'FILTERED_FILES', 'SELECT', 'SEARCH_TIME',
-    'handle_pm_next_page', 'handle_pm_languages', 'handle_pm_lang_search',
-    'handle_pm_quality', 'handle_pm_qual_search', 'build_pagination_buttons',
-    'build_file_links', 'handle_pagination', 'get_available_languages',
-    'get_available_qualities', 'apply_filters', 'build_result_message',
-    'spell_search_callback', 'send_request_callback', 'not_there_callback', 'auto_filter'
+    "ALL_FILES", "FILTERED_FILES", "BUTTONS", "SELECT", "SEARCH_TIME",
+    "auto_filter", "handle_pm_callback",
 ]
-
