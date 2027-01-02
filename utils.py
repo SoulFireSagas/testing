@@ -12,7 +12,6 @@ import pytz
 import aiohttp 
 from typing import List, Dict, Optional
 from Script import script
-from series.series_parser import parse_series_info, parse_series_title
 
 logger = logging.getLogger(__name__)
 
