@@ -130,11 +130,3 @@ SHORTLINK = is_enabled('SHORTLINK', False)
 
 # for Premium 
 IS_PREMIUM = is_enabled('IS_PREMIUM', True)
-
-# TMDB API setup
-TMDB_API_KEY = environ.get("TMDB_API_KEY", "") # Get API key from here - https://www.themoviedb.org/settings/api
-if not TMDB_API_KEY or TMDB_API_KEY == "":
-    TMDB_API_KEY = None
-    logger.info('⚠️ TMDB_API_KEY is missing - Spell check suggestions will not work')
-else:
-    logger.info('✅ TMDB_API_KEY loaded successfully')
